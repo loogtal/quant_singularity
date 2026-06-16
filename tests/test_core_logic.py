@@ -148,6 +148,20 @@ def test_dual_risk_daily_loss_gate():
     assert d["allow_trade"] is False
 
 
+# ── regime hysteresis (anti-flicker, fixed this cycle) ───────────────────────
+
+def test_regime_hysteresis_ignores_single_blip():
+    from meta.market_state import MarketState
+    ms = MarketState.__new__(MarketState)
+    ms._confirmed_regime = "sideways"; ms._pending_regime = None
+    ms._pending_count = 0; ms._CONFIRM_CYCLES = 2
+    out = [ms._confirm_regime(r) for r in
+           ["sideways", "bull", "sideways", "bull", "bull", "sideways", "sideways"]]
+    assert out[1] == "sideways"   # 1-cycle blip ignored
+    assert out[4] == "bull"       # 2 consecutive commits
+    assert out[6] == "sideways"   # later sustained switch commits
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

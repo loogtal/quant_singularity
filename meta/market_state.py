@@ -25,6 +25,13 @@ class MarketState:
             "btc_change_24h": 0.0,
         }
         self._last_fallback_log: float = 0.0   # rate-limit log spam
+        # Regime hysteresis: a new regime must persist CONFIRM_CYCLES cycles before it
+        # takes effect, so single-cycle blips near a threshold don't flip the regime
+        # (and churn mode selection). Light (2 cycles) so it can never get "stuck".
+        self._confirmed_regime: str = "sideways"
+        self._pending_regime: str | None = None
+        self._pending_count: int = 0
+        self._CONFIRM_CYCLES: int = 2
 
     def detect_regime(self, closes: np.ndarray) -> str:
         return self.regime_classifier.classify(closes)
@@ -38,6 +45,20 @@ class MarketState:
         combined = atr_pct * 0.6 + ret_vol * 0.4
         return round(float(np.clip(combined / 0.05, 0.05, 0.99)), 4)
 
+    def _confirm_regime(self, raw: str) -> str:
+        """Require a new regime to persist CONFIRM_CYCLES cycles before switching."""
+        if raw == self._confirmed_regime:
+            self._pending_regime, self._pending_count = None, 0
+            return self._confirmed_regime
+        if raw == self._pending_regime:
+            self._pending_count += 1
+        else:
+            self._pending_regime, self._pending_count = raw, 1
+        if self._pending_count >= self._CONFIRM_CYCLES:
+            self._confirmed_regime = raw
+            self._pending_regime, self._pending_count = None, 0
+        return self._confirmed_regime
+
     def update(self, intel: dict | None = None) -> dict:
         try:
             df = self.market.get_ohlcv_df(self.REF_SYMBOL, timeframe="1h", limit=250)
@@ -50,9 +71,10 @@ class MarketState:
 
             # Use market intel fusion when available — catches early regime shifts
             if intel:
-                regime = self.regime_classifier.classify_with_intel(closes, intel)
+                raw_regime = self.regime_classifier.classify_with_intel(closes, intel)
             else:
-                regime = self.detect_regime(closes)
+                raw_regime = self.detect_regime(closes)
+            regime = self._confirm_regime(raw_regime)
             volatility = self.calculate_volatility(closes, atr)
             risk_on = self.regime_classifier.risk_on(regime, volatility)
 

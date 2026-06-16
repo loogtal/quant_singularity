@@ -54,17 +54,21 @@ class MarketIntelligence:
         self.market = MarketData()
         self._cache: Optional[dict] = None
         self._cache_ts: float = 0.0
+        self._last_real_fg: float | None = None   # last successful live index value
 
     def _fetch_real_fear_greed(self) -> float | None:
         """
         Pull the live Crypto Fear & Greed Index from alternative.me (free, no key needed).
-        Updates once per day; falls back silently to the price-action proxy on failure.
+        Updates once per day. On success caches the value so an intermittent API failure
+        reuses the last real reading instead of flipping to the (very different) proxy.
         """
         try:
             url = "https://api.alternative.me/fng/?limit=1"
             with urllib.request.urlopen(url, timeout=6) as resp:
                 data = json.loads(resp.read())
-                return float(data["data"][0]["value"])
+                val = float(data["data"][0]["value"])
+                self._last_real_fg = val
+                return val
         except Exception:
             return None
 
@@ -76,7 +80,15 @@ class MarketIntelligence:
         breadth  = self._compute_breadth()
         funding  = self._compute_aggregate_funding()
         real_fg  = self._fetch_real_fear_greed()          # live index (preferred)
-        fg       = real_fg if real_fg is not None else self._compute_fear_greed(breadth, funding)
+        # Prefer live; on failure reuse the last real reading (F&G moves daily, so a
+        # stale-but-real value beats flipping to the proxy); only use the proxy if we
+        # have never gotten a live reading. This stops the 12↔76 hour-to-hour swings.
+        if real_fg is not None:
+            fg, fg_source = real_fg, "live"
+        elif self._last_real_fg is not None:
+            fg, fg_source = self._last_real_fg, "live_cached"
+        else:
+            fg, fg_source = self._compute_fear_greed(breadth, funding), "proxy"
         trend    = self._dominant_trend(breadth)
         btc_rs   = self._compute_btc_relative_strength()
         btc_cycle = self._compute_btc_cycle()
@@ -93,7 +105,7 @@ class MarketIntelligence:
             "btc_rs_score":      btc_rs["btc_rs_score"],
             "alt_season":        btc_rs["alt_season"],
             "btc_dominant":      btc_rs["btc_dominant"],
-            "fear_greed_source": "live" if real_fg is not None else "proxy",
+            "fear_greed_source": fg_source,
             "btc_cycle":         btc_cycle,
         }
         self._cache = result
