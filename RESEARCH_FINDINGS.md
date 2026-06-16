@@ -94,3 +94,18 @@ and will deploy capital the moment — and only the moment — a validated edge 
 - **No live forward paper-trading track record**: the final pre-live step (run paper
   for weeks, compare to backtest) requires calendar time.
 - **L2/tick/liquidation microstructure edges**: no historical data via REST.
+
+## Next frontier: order-flow microstructure (data-collection started)
+
+The only untested edge family left needs data REST doesn't keep history for, so it
+must be RECORDED live. Tooling is now in place (collect now, analyse later):
+
+- `scripts/collect_microstructure.py` — records order-book imbalance (OBI), taker
+  trade-flow, spread, funding per interval to `storage/microstructure/*.jsonl`.
+  Run on a persistent host: `nohup python scripts/collect_microstructure.py &`
+- `scripts/analyze_microstructure.py` — after data accumulates, tests whether OBI /
+  trade-flow predict forward returns (IC + net-of-cost signal). Validate-before-build
+  gate for any live microstructure strategy.
+
+This is a multi-week research effort (collect → analyse → build only if edge),
+not a quick win. It is the honest long-term path to a real edge.

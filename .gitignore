@@ -35,3 +35,5 @@ uploads/
 *.log
 .pytest_cache/
 ponytail/
+storage/microstructure/
+storage/*.jsonl
