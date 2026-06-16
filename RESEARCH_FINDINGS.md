@@ -20,6 +20,8 @@ market adapter (no lookahead), simulate the live `TradeManager` exits
 | Cross-sectional momentum (long strong / short weak, market-neutral) | `backtest_xsec_momentum.py` | **No reliable edge.** Sweep of lookback/rebal/k mostly negative; 30d momentum REVERSED (negative long-short spread = momentum crash). Best config +5% but Sharpe 0.25 / 29% DD (noise). Long-lookback spread ~1%/period but doesn't beat turnover cost. |
 | Cross-exchange divergence / stat-arb (Binance vs Gate.io) | `backtest_cross_exchange.py` | **No retail-capturable edge.** Over 1000×1m bars the cross-venue spread NEVER exceeded an optimistic 0.12% round-trip cost (max divergence 0.024–0.053%). HFT keeps venues aligned to <0.03%. Capturable/day = 0.000%. |
 
+| Funding-carry ENGINE (delta-neutral long-spot/short-perp, realistic spot 0.1% + perp 0.02% fees) | `backtest_funding_carry.py` | **~Breakeven, not worth building.** All reselect/top configs net −5% to −0.03%/yr; best (low churn) ≈ −0.03%. High Sharpe (12–16) is misleading — tiny low-variance returns that net ≈0 after the spot leg's 0.1% fee. Funding on liquid perps is too small to beat spot fees this period. Validated BEFORE building the spot+perp execution layer — which the result says is NOT justified. |
+
 L2 order-book microstructure and liquidation-cascade edges are NOT testable here — historical L2/tick/liquidation data is not available via REST (would need a stored dataset / live capture).
 
 ## The core lesson
