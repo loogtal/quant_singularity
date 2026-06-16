@@ -38,9 +38,16 @@ while true; do
     log "Starting main.py ..."
     START_TS=$(date +%s)
 
-    # Run with live trading log file (append, never truncate)
-    # Use setsid to give a new session so stdin/stdout redirects work cleanly
-    if setsid "$PYTHON" "$MAIN" >> "$LOG_DIR/trading.log" 2>&1; then
+    # Run with live trading log file (append, never truncate).
+    # setsid gives a fresh session on Linux but is ABSENT on macOS (caused an
+    # exit-127 crash loop) — fall back to running python directly there. nohup on
+    # the watchdog already detaches it from the terminal, so setsid is optional.
+    if command -v setsid >/dev/null 2>&1; then
+        RUNNER=(setsid "$PYTHON" "$MAIN")
+    else
+        RUNNER=("$PYTHON" "$MAIN")
+    fi
+    if "${RUNNER[@]}" >> "$LOG_DIR/trading.log" 2>&1; then
         EXIT_CODE=0
     else
         EXIT_CODE=$?

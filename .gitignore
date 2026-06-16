@@ -37,3 +37,4 @@ uploads/
 ponytail/
 storage/microstructure/
 storage/*.jsonl
+nohup.out
