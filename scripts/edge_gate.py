@@ -36,6 +36,7 @@ import numpy as np
 MIN_TOTAL_RET   = 0.0     # walk-forward total must be positive net of cost
 MIN_WIN_FRACTION = 0.55   # >55% of windows profitable (consistency, not one lucky window)
 MAX_DD          = 25.0    # no single window worse than -25% peak-to-trough
+MIN_WINDOWS     = 4       # need >=4 walk-forward windows or "100% win" is just 1 lucky window
 
 
 def _windows(ts, start_idx, win_bars):
@@ -50,6 +51,7 @@ def _verdict(name: str, rets: list[float], dds: list[float]) -> bool:
     win_frac = sum(1 for r in rets if r > 0) / len(rets)
     worst_dd = max(dds) if dds else 0.0
     reasons = []
+    if len(rets) < MIN_WINDOWS:       reasons.append(f"only {len(rets)} window(s)<{MIN_WINDOWS} (not enough data)")
     if total <= MIN_TOTAL_RET:        reasons.append(f"total {total:+.1f}%<=0")
     if win_frac < MIN_WIN_FRACTION:   reasons.append(f"win {win_frac:.0%}<{MIN_WIN_FRACTION:.0%}")
     if worst_dd >= MAX_DD:            reasons.append(f"DD {worst_dd:.0f}%>={MAX_DD:.0f}%")

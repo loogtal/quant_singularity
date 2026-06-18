@@ -75,11 +75,13 @@ def status() -> dict:
 def edge_is_go() -> bool:
     """Run the real edge gate (slow, once/day). exit 0 = a GO; 2 = NO-GO."""
     try:
+        # Robust params: enough walk-forward windows that a single lucky quarter
+        # can't trigger a false GO (passive 15mo→~5 windows, active 3mo→~8 windows).
         r = subprocess.run(
-            [_PY, "scripts/edge_gate.py", "--active-months", "2",
-             "--passive-months", "6", "--passive-window-days", "90"],
+            [_PY, "scripts/edge_gate.py", "--active-months", "3",
+             "--passive-months", "15", "--passive-window-days", "90"],
             cwd=str(Path(__file__).resolve().parent.parent),
-            capture_output=True, timeout=900)
+            capture_output=True, timeout=1200)
         return r.returncode == 0
     except Exception:
         return False
