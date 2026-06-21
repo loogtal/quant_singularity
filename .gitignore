@@ -39,3 +39,4 @@ storage/microstructure/
 storage/*.jsonl
 nohup.out
 storage/engine.lock
+storage/positioning/

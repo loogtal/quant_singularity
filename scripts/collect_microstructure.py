@@ -25,6 +25,7 @@ import argparse
 import json
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,7 +38,35 @@ from config.settings import STORAGE_DIR
 from data.binance_client import BinanceClient
 
 _OUT_DIR = STORAGE_DIR / "microstructure"
+_POS_DIR = STORAGE_DIR / "positioning"
 DEFAULT_SYMBOLS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+_POS_BASE = "https://fapi.binance.com/futures/data/"
+
+
+def capture_positioning(symbols: list[str]) -> None:
+    """Hourly snapshot of free positioning data (retail/top-trader/taker/OI) — the
+    retail-accessible frontier. Builds a multi-regime dataset over time so the
+    contrarian signal (which is regime-dependent on ~20d) can be studied honestly."""
+    _POS_DIR.mkdir(parents=True, exist_ok=True)
+    for sym in symbols:
+        pair = sym.replace("/", "").replace(":USDT", "")   # BTC/USDT:USDT -> BTCUSDT
+        row = {"ts": int(time.time() * 1000)}
+        try:
+            for ep, key, out in (
+                ("globalLongShortAccountRatio", "longShortRatio", "retail_ls"),
+                ("topLongShortPositionRatio",   "longShortRatio", "top_ls"),
+                ("takerlongshortRatio",         "buySellRatio",   "taker_bs"),
+                ("openInterestHist",            "sumOpenInterest", "oi"),
+            ):
+                url = f"{_POS_BASE}{ep}?symbol={pair}&period=1h&limit=1"
+                d = json.loads(urllib.request.urlopen(url, timeout=10).read())
+                if d:
+                    row[out] = float(d[-1][key])
+        except Exception:
+            continue
+        if len(row) > 1:
+            with open(_POS_DIR / f"{pair}.jsonl", "a") as f:
+                f.write(json.dumps(row) + "\n")
 
 
 def snapshot(ex, symbol: str, depth: int, funding_rate: float) -> dict | None:
@@ -102,13 +131,14 @@ def main():
           f"(depth={args.depth}) → {_OUT_DIR}")
     n = 0
     while True:
-        # refresh funding hourly
+        # refresh funding + capture positioning hourly
         if time.time() - last_funding > 3600:
             for s in args.symbols:
                 try:
                     funding[s] = float(ex.fetch_funding_rate(s).get("fundingRate") or 0.0)
                 except Exception:
                     funding.setdefault(s, 0.0)
+            capture_positioning(args.symbols)
             last_funding = time.time()
 
         for s in args.symbols:
