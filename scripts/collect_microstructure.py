@@ -122,6 +122,9 @@ def main():
     p.add_argument("--once", action="store_true", help="capture a single snapshot and exit (smoke test)")
     args = p.parse_args()
 
+    if not args.once:
+        from core.singleton import acquire
+        acquire("collector")                 # race-free single-instance guard
     _OUT_DIR.mkdir(parents=True, exist_ok=True)
     ex = BinanceClient().get_exchange()
     funding: dict[str, float] = {}

@@ -88,6 +88,8 @@ def edge_is_go() -> bool:
 
 
 def main():
+    from core.singleton import acquire
+    acquire("watcher")                       # race-free single-instance guard
     notify("🟢 Quant Watcher เริ่มทำงาน",
            "จะเตือนเฉพาะตอนสำคัญ (บอทล่ม / มีโอกาส GO / สรุปรายวัน) — ลืมมันไปได้เลย")
     prev_bot = True
