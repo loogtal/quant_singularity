@@ -30,10 +30,23 @@ load_dotenv()
 from config.settings import STORAGE_DIR
 import json
 
-CHECK_EVERY = 3600          # light check hourly
+CHECK_EVERY = 120           # loop every 2 min (heavy checks are date-gated to once/day)
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# Dogfood: ping our own Heartbeat product each loop WHILE the bot is alive. If the
+# trading bot dies, the pings stop and Heartbeat alerts us — monitoring the bot
+# with the very product we built.
+HEARTBEAT_URL = os.getenv("QS_HEARTBEAT_URL", "").strip()
 _PY = sys.executable
+
+
+def heartbeat_ping():
+    if not HEARTBEAT_URL:
+        return
+    try:
+        urllib.request.urlopen(HEARTBEAT_URL, timeout=8)
+    except Exception:
+        pass
 
 
 def notify(title: str, msg: str) -> None:
@@ -101,6 +114,10 @@ def main():
         try:
             s = status()
             today = datetime.now(timezone.utc).date()
+
+            # 0) dogfood: ping Heartbeat only while the bot is alive
+            if s["bot"]:
+                heartbeat_ping()
 
             # 1) bot stopped (transition only)
             if prev_bot and not s["bot"]:
