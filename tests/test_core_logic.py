@@ -678,10 +678,12 @@ def test_versions_record_approve_and_roll_back():
         assert sv.propose("active", dict(good), "again") == v1        # same params, same id
         assert sv.live_params("active") is None                      # nothing approved yet
 
-        sv.approve(v2)
+        gated = []
+        sv.approve(v2, gate=lambda s, p: gated.append((s, p)) or True)
+        assert gated == [("active", sv.live_params("active"))], "gate runs on the version's own params"
         assert sv.live_params("active")["take_profit"] == 0.02
         assert "sharpe" not in sv.live_params("active")               # meta stripped
-        sv.approve(v1)                                                # rollback = approve older
+        sv.approve(v1, gate=lambda s, p: True)                        # rollback = approve older
         assert sv.live_params("active") == {k: v for k, v in good.items()}
         sv.revoke("active")
         assert sv.live_params("active") is None
@@ -692,6 +694,14 @@ def test_versions_record_approve_and_roll_back():
             raise AssertionError("R:R 1.0 must be refused")
         except ValueError as exc:
             assert "R:R" in str(exc)
+
+        try:
+            sv.approve(v2, gate=lambda s, p: False)
+            raise AssertionError("NO-GO must be refused")
+        except ValueError as exc:
+            assert "NO-GO" in str(exc)
+        assert sv.live_params("active") is None, "a NO-GO version never goes live"
+        assert sv._find(sv._load(), v2)["edge_gate"]["go"] is False, "the NO-GO is on record"
 
 
 def test_live_mode_records_candidates_but_never_applies_them():

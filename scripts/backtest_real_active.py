@@ -144,7 +144,7 @@ def fetch_data(symbols: list[str], months: float = 3.0) -> dict:
 def replay(data: dict, symbols: list[str], mode: str,
            start_ms: int | None = None, end_ms: int | None = None,
            warmup: int = 80, min_conf: float = 0.0, use_tm: bool = True,
-           cooldown: int = 0) -> dict:
+           cooldown: int = 0, params: dict | None = None) -> dict:
     """
     Replay the REAL ActiveStrategy over [start_ms, end_ms] (default: full range).
     The adapter still serves pre-window history for warmup, so no window starts blind.
@@ -158,6 +158,8 @@ def replay(data: dict, symbols: list[str], mode: str,
     adapter = PointInTimeMarket(data)
     AS._session_quality = _patched_session_quality      # patch wall-clock gate
     strat = AS.ActiveStrategy()
+    if params:                                          # a strategy version under test
+        strat.update_params(params)
     strat.market = adapter
     strat.funding = _StubFunding()
     # Simulate live exits (trailing/breakeven/partial-TP) via TradeManager on 15m ATR.

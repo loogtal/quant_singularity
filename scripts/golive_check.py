@@ -277,9 +277,14 @@ def _check_edge_gate():
     """
     if os.environ.get("QS_SKIP_EDGE_GATE", "").lower() in ("true", "1", "yes"):
         return "SKIPPED via QS_SKIP_EDGE_GATE (you are trading without validated edge)"
-    from scripts.edge_gate import gate_active, gate_passive
-    active_go  = gate_active(2.0, 10.0)
-    passive_go = gate_passive(18.0, 90.0)   # 9mo gave 2 windows -> always NO-GO under MIN_WINDOWS=4
+    from scripts.edge_gate import gate_version
+    from self_evolve import strategy_versions
+    from self_evolve.strategy_evolver import DEFAULTS
+    # Gate the params live will actually run (approved version, else evolver DEFAULTS),
+    # not the strategy classes' constructor defaults, which differ (active TP 0.015 vs 0.0175).
+    run = {s: strategy_versions.live_params(s) or dict(DEFAULTS[s]) for s in ("active", "passive")}
+    active_go  = gate_version("active", run["active"])
+    passive_go = gate_version("passive", run["passive"])
     if not (active_go or passive_go):
         raise ValueError(
             "edge_gate: NO-GO for both engines — no validated edge in the current "

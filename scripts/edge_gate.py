@@ -63,7 +63,7 @@ def _verdict(name: str, rets: list[float], dds: list[float]) -> bool:
     return ok
 
 
-def gate_active(months: float, window_days: float) -> bool:
+def gate_active(months: float, window_days: float, params: dict | None = None) -> bool:
     from scripts.backtest_real_active import fetch_data, replay
     symbols = ["SOL/USDT:USDT", "BNB/USDT:USDT"]
     print(f"\n[ACTIVE] fetching ~{months}mo …")
@@ -78,14 +78,15 @@ def gate_active(months: float, window_days: float) -> bool:
     for mode in ("momentum", "mean_reversion"):
         rets, dds = [], []
         for s in starts:
-            st = replay(data, symbols, mode, int(ts[s]), int(ts[min(s + win, len(ts) - 1)]))
+            st = replay(data, symbols, mode, int(ts[s]), int(ts[min(s + win, len(ts) - 1)]),
+                        params=params)
             if st:
                 rets.append(st["return_pct"]); dds.append(st["max_drawdown_pct"])
         any_go |= _verdict(f"active/{mode}", rets, dds)
     return any_go
 
 
-def gate_passive(months: float, window_days: float) -> bool:
+def gate_passive(months: float, window_days: float, params: dict | None = None) -> bool:
     from scripts.backtest_real_passive import fetch_data, replay
     symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
     print(f"\n[PASSIVE] fetching ~{months}mo …")
@@ -98,10 +99,17 @@ def gate_passive(months: float, window_days: float) -> bool:
     starts = _windows(ts, 100, win)
     rets, dds = [], []
     for s in starts:
-        st = replay(data, symbols, int(ts[s]), int(ts[min(s + win, len(ts) - 1)]))
+        st = replay(data, symbols, int(ts[s]), int(ts[min(s + win, len(ts) - 1)]), params=params)
         if st:
             rets.append(st["return_pct"]); dds.append(st["max_drawdown_pct"])
     return _verdict("passive", rets, dds)
+
+
+def gate_version(strategy: str, params: dict) -> bool:
+    """GO/NO-GO for one strategy version's params, on the default windows."""
+    if strategy == "active":
+        return gate_active(3.0, 10.0, params)
+    return gate_passive(18.0, 90.0, params)
 
 
 def main():

@@ -55,7 +55,7 @@ def fetch_data(symbols: list[str], months: float) -> dict:
 
 def replay(data: dict, symbols: list[str],
            start_ms: int | None = None, end_ms: int | None = None,
-           use_tm: bool = True) -> dict:
+           use_tm: bool = True, params: dict | None = None) -> dict:
     base = data.get((symbols[0], "1d"))
     if base is None or len(base) < 120:
         return {}
@@ -63,6 +63,8 @@ def replay(data: dict, symbols: list[str],
 
     adapter = PointInTimeMarket(data)
     strat = PS.PassiveStrategy()
+    if params:                                          # a strategy version under test
+        strat.update_params(params)
     strat.market = adapter
     # TradeManager simulates the live exits (trailing stop, breakeven-lock after
     # +activation profit, partial-TP at TP1 → extend to TP2). It reads ATR via the

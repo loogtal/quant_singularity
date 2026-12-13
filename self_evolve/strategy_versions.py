@@ -7,9 +7,12 @@ human-approved one runs with real money.
   live mode:  strategies run ONLY the approved version (or DEFAULTS if none).
               New proposals are recorded as candidates and never applied.
 
+Approval needs the promotion criteria (R:R, bounds) AND a GO from the edge_gate
+walk-forward run on that version's own params — a few minutes, fresh data each time.
+
 CLI (approval takes effect on the next bot restart):
     python -m self_evolve.strategy_versions                  # list versions
-    python -m self_evolve.strategy_versions approve active-3 # also the rollback: approve an older id
+    python -m self_evolve.strategy_versions approve active-3 # rollback: approve an older id (re-gated)
     python -m self_evolve.strategy_versions revoke active    # back to DEFAULTS
 """
 
@@ -78,17 +81,33 @@ def check(strategy: str, params: dict) -> str | None:
     return None
 
 
-def approve(vid: str, by: str = "human") -> dict:
-    reg = _load()
+def _edge_gate(strategy: str, params: dict) -> bool:
+    from scripts.edge_gate import gate_version
+    return gate_version(strategy, params)
+
+
+def _find(reg: dict, vid: str) -> dict:
     v = next((v for v in reg["versions"] if v["id"] == vid), None)
     if v is None:
         raise ValueError(f"no version {vid}")
+    return v
+
+
+def approve(vid: str, by: str = "human", gate=_edge_gate) -> dict:
+    v = _find(_load(), vid)
     problem = check(v["strategy"], v["params"])
     if problem:
         raise ValueError(f"{vid} fails promotion criteria: {problem}")
-    reg["live"][v["strategy"]] = vid
-    reg["approvals"].append({"strategy": v["strategy"], "id": vid, "by": by, "at": _now()})
+    go = gate(v["strategy"], v["params"])
+    reg = _load()                            # re-read: the bot may have written meanwhile
+    v = _find(reg, vid)
+    v["edge_gate"] = {"go": go, "at": _now()}
+    if go:
+        reg["live"][v["strategy"]] = vid
+        reg["approvals"].append({"strategy": v["strategy"], "id": vid, "by": by, "at": _now()})
     _save(reg)
+    if not go:
+        raise ValueError(f"{vid} is NO-GO on the edge_gate walk-forward (reasons above)")
     return v
 
 
@@ -118,8 +137,10 @@ def _main(argv: list[str]) -> int:
     reg = _load()
     for v in reg["versions"]:
         mark = "LIVE" if reg["live"].get(v["strategy"]) == v["id"] else "    "
+        g = v.get("edge_gate")
+        gate = "-" if g is None else ("GO" if g["go"] else "NO-GO")
         print(f"{mark} {v['id']:<12} {v['created_at']}  {v['source']:<14} "
-              f"sharpe={v['backtest_sharpe']}  {v['params']}")
+              f"sharpe={v['backtest_sharpe']}  gate={gate:<5}  {v['params']}")
     if not reg["versions"]:
         print("no versions recorded yet")
     return 0
