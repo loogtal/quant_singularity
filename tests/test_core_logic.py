@@ -15,6 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Keep test log lines out of the running bot's storage/logs/trader.log.
+# get_logger() reads LOG_DIR when the logger is first built, which happens on
+# the first import of a module that logs — always after this line.
+import core.logger  # noqa: E402
+
+core.logger.LOG_DIR = Path(tempfile.mkdtemp(prefix="qs-test-logs-"))
+
 
 # ── portfolio engine ────────────────────────────────────────────────────────
 
