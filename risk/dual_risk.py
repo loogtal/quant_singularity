@@ -20,7 +20,34 @@ from config.dual_settings import (
     PASSIVE_STOP_LOSS,
     PASSIVE_TAKE_PROFIT,
 )
+from config.settings import STORAGE_DIR
 from risk.kelly import KellyCriterion
+
+# ── latched halt ─────────────────────────────────────────────────────────────
+# A halt only a human can clear. The engine writes this file and never deletes
+# it, so it survives restarts and the engine can't talk itself out of it.
+# While it exists no new positions open; open ones are still managed.
+#   halt by hand:  echo "reason" > storage/HALT
+#   resume:        cat storage/HALT  → fix the cause → rm storage/HALT
+HALT_FILE = STORAGE_DIR / "HALT"
+
+
+def halt_reason() -> Optional[str]:
+    """None when trading is allowed, otherwise why it is halted."""
+    try:
+        return HALT_FILE.read_text().strip() or "halted (no reason given)"
+    except FileNotFoundError:
+        return None
+    except OSError as exc:            # can't read it → stay halted (fail closed)
+        return f"halt file unreadable: {exc}"
+
+
+def latch_halt(reason: str) -> bool:
+    """Write the halt file. True only if this call created it (alert once)."""
+    if HALT_FILE.exists():
+        return False
+    HALT_FILE.write_text(f"{datetime.now(timezone.utc).isoformat()} {reason}\n")
+    return True
 
 
 class DualConflictChecker:

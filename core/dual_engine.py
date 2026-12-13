@@ -16,7 +16,7 @@ from config.dual_settings import (
     PASSIVE_LEVERAGE,
     PASSIVE_MAX_POSITIONS,
 )
-from config.settings import DASHBOARD_ENABLED, LOOP_DELAY_SECONDS
+from config.settings import DASHBOARD_ENABLED, LOOP_DELAY_SECONDS, _env_float
 from core.broker import create_broker
 from core.logger import get_logger
 from core.state_manager import StateManager
@@ -52,7 +52,8 @@ from data.market_microstructure import MarketMicrostructure
 from data.news_feed import NewsFeed
 from meta.adaptive_controller import AdaptiveController
 from research.equity_tracker import EquityTracker
-from core.position_sync import sync_positions_from_state, sync_positions_from_binance
+from core.position_sync import reconcile_with_exchange, sync_positions_from_state
+from risk.dual_risk import halt_reason, latch_halt
 
 
 CYCLE_PRINT_INTERVAL = 20
@@ -169,20 +170,8 @@ class DualEngine:
             )
             if n > 0:
                 self.log.info(f"[PositionSync] restored {n} positions from state file")
-            else:
-                # Fallback: sync directly from Binance API
-                from data.binance_client import BinanceClient
-                ex = BinanceClient().get_exchange()
-                n2 = sync_positions_from_binance(
-                    ex,
-                    self.passive_portfolio,
-                    self.active_portfolio,
-                )
-                if n2 > 0:
-                    self.log.info(
-                        f"[PositionSync] restored {n2} positions from Binance API "
-                        f"(no TP/SL — monitor manually)"
-                    )
+            # Live: the state file is only our belief — check it against Binance.
+            self._reconcile("startup")
 
             # After sync, reset _peak_equity to actual equity from saved state so
             # the drawdown gauge starts from a sensible baseline, not initial_cash.
@@ -1714,6 +1703,32 @@ class DualEngine:
                     f"sharpe={new_a.get('sharpe')}"
                 )
 
+    # ── latched halt + exchange reconciliation ─────────────────────────────────
+
+    RECON_EVERY_CYCLES = 20      # ~5 min at a 15 s loop
+    RECON_BALANCE_TOL  = _env_float("QS_RECON_BALANCE_TOL", 0.05)   # 0 = positions only
+
+    def _halt(self, reason: str) -> None:
+        """Latch a halt (storage/HALT) that only a human clears."""
+        if latch_halt(reason):
+            self.log.error(f"[HALT] latched: {reason} — rm storage/HALT to resume")
+            self.alerting.halt(reason)
+
+    def _reconcile(self, when: str) -> None:
+        """Live only: latch a halt if the books disagree with the exchange."""
+        ex = getattr(self.broker, "_ex", None)
+        if ex is None:           # paper: no exchange-side truth to compare with
+            return
+        try:
+            diffs = reconcile_with_exchange(
+                ex, self.passive_portfolio, self.active_portfolio, self.RECON_BALANCE_TOL
+            )
+        except Exception as exc:
+            self.log.warning(f"[Reconcile] {when}: exchange unreadable, skipped: {exc}")
+            return
+        if diffs:
+            self._halt(f"reconcile mismatch ({when}): " + "; ".join(diffs))
+
     # ── R:R guardian ────────────────────────────────────────────────────────────
 
     def _enforce_rr_guardian(self) -> None:
@@ -2251,30 +2266,22 @@ class DualEngine:
                     self.active_portfolio.equity,
                 )
                 if portfolio_check["halt"]:
-                    self.log.warning(f"[DualEngine] halt: {portfolio_check['reason']}")
-                    self.alerting.halt(portfolio_check["reason"])
+                    # Latched: the kill switch used to clear itself (it even
+                    # rescaled the capital base from the Binance balance to do
+                    # so). Now only a human resumes trading.
+                    self._halt(portfolio_check["reason"])
+
+                if self.cycle % self.RECON_EVERY_CYCLES == 0:
+                    self._reconcile("periodic")
+
+                _halted = halt_reason()
+                if _halted:
+                    # Open positions were already managed above (stops keep
+                    # running at the normal cadence); only new entries stop.
+                    if self._should_print_cycle():
+                        self.log.warning(f"[HALT] no new trades: {_halted} — rm storage/HALT to resume")
                     self._persist_state(market_state)
-                    # Auto-reset kill switch if Binance actual balance is healthy
-                    # (protects against false triggers from rate-limit-induced tracking errors)
-                    try:
-                        actual_balance = self.broker._client.fetch_balance_usdt() if hasattr(self.broker, "_client") else 0.0
-                        if actual_balance <= 0:
-                            from data.binance_client import BinanceClient
-                            actual_balance = BinanceClient().fetch_balance_usdt()
-                        from config.dual_settings import KILL_SWITCH_EQUITY
-                        if actual_balance > 0 and actual_balance >= KILL_SWITCH_EQUITY:
-                            self.log.info(
-                                f"[KillSwitch] Binance balance={actual_balance:.2f} >= "
-                                f"threshold={KILL_SWITCH_EQUITY:.2f} — resetting internal equity"
-                            )
-                            # Re-sync portfolio initial_cash to actual balance
-                            total = self.passive_portfolio.initial_cash + self.active_portfolio.initial_cash
-                            ratio = actual_balance / max(total, 1.0)
-                            self.passive_portfolio.initial_cash = round(self.passive_portfolio.initial_cash * ratio, 2)
-                            self.active_portfolio.initial_cash  = round(self.active_portfolio.initial_cash  * ratio, 2)
-                    except Exception:
-                        pass
-                    time.sleep(300)
+                    time.sleep(LOOP_DELAY_SECONDS)
                     continue
 
                 # ── capital rebalance ───────────────────────────────────────────

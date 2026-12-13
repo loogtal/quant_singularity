@@ -560,6 +560,97 @@ def test_open_position_passes_account_equity_to_broker():
     assert seen.get("equity") == 5000
 
 
+# ── exchange reconciliation + latched halt ───────────────────────────────────
+
+class _ReconExchange:
+    def __init__(self, positions=(), usdt_total=0.0, broken=False):
+        self.positions, self.usdt_total, self.broken = list(positions), usdt_total, broken
+
+    def fetch_positions(self):
+        import ccxt
+        if self.broken:
+            raise ccxt.NetworkError("exchange down")
+        return self.positions
+
+    def fetch_balance(self):
+        return {"USDT": {"total": self.usdt_total}}
+
+
+def _recon_books():
+    """passive: BTC long 0.01 · active: ETH short 0.5 · total equity 5000."""
+    from portfolio.portfolio_engine import PortfolioEngine
+    passive, active = PortfolioEngine(initial_cash=3000), PortfolioEngine(initial_cash=2000)
+    passive.positions.append({"symbol": "BTC/USDT:USDT", "side": "LONG", "size": 0.01})
+    active.positions.append({"symbol": "ETH/USDT:USDT", "side": "SHORT", "size": 0.5})
+    return passive, active
+
+
+def _pos(sym, side, n):
+    return {"symbol": sym, "side": side, "contracts": n}
+
+
+def test_reconcile_flags_orphans_ghosts_and_size_drift():
+    from core.position_sync import reconcile_with_exchange
+    passive, active = _recon_books()
+
+    same = _ReconExchange([_pos("BTC/USDT:USDT", "long", 0.01), _pos("ETH/USDT:USDT", "short", 0.5),
+                           _pos("DOGE/USDT:USDT", None, 0)])
+    assert reconcile_with_exchange(same, passive, active, balance_tol=0) == []
+
+    active.positions.append({"symbol": "XRP/USDT:USDT", "side": "LONG", "size": 100})   # ghost
+    off = _ReconExchange([_pos("BTC/USDT:USDT", "long", 0.01),
+                          _pos("ETH/USDT:USDT", "short", 0.4),                        # drift
+                          _pos("SOL/USDT:USDT", "long", 3)])                          # orphan
+    diffs = reconcile_with_exchange(off, passive, active, balance_tol=0)
+    assert [d.split(":")[0] for d in diffs] == ["ETH/USDT", "SOL/USDT", "XRP/USDT"], diffs
+
+
+def test_reconcile_balance_drift_beyond_tolerance():
+    from core.position_sync import reconcile_with_exchange
+    passive, active = _recon_books()
+    held = [_pos("BTC/USDT:USDT", "long", 0.01), _pos("ETH/USDT:USDT", "short", 0.5)]
+    assert reconcile_with_exchange(_ReconExchange(held, 4900), passive, active, 0.05) == []
+    diffs = reconcile_with_exchange(_ReconExchange(held, 4500), passive, active, 0.05)
+    assert len(diffs) == 1 and diffs[0].startswith("balance"), diffs
+    assert reconcile_with_exchange(_ReconExchange(held, 4500), passive, active, 0) == []
+
+
+def test_halt_latches_until_a_human_removes_it():
+    import logging
+    from types import SimpleNamespace
+
+    import risk.dual_risk as dr
+    from core.dual_engine import DualEngine
+
+    saved = dr.HALT_FILE
+    with tempfile.TemporaryDirectory() as d:
+        dr.HALT_FILE = Path(d) / "HALT"          # never touch the real bot's halt file
+        try:
+            passive, active = _recon_books()
+            alerts = []
+            eng = SimpleNamespace(
+                broker=SimpleNamespace(_ex=_ReconExchange(broken=True)),
+                passive_portfolio=passive, active_portfolio=active, RECON_BALANCE_TOL=0.0,
+                log=logging.getLogger("test"), alerting=SimpleNamespace(halt=alerts.append),
+            )
+            eng._halt = lambda r: DualEngine._halt(eng, r)
+
+            DualEngine._reconcile(eng, "test")          # unreadable exchange: not a mismatch
+            assert dr.halt_reason() is None
+
+            eng.broker._ex = _ReconExchange([_pos("SOL/USDT:USDT", "long", 3)])
+            DualEngine._reconcile(eng, "test")          # orphan + missing books → halt
+            reason = dr.halt_reason()
+            assert reason and "SOL/USDT:USDT" in reason
+            DualEngine._reconcile(eng, "test")          # stays latched, alerts once
+            assert len(alerts) == 1
+
+            dr.HALT_FILE.unlink()                        # the human clears it
+            assert dr.halt_reason() is None
+        finally:
+            dr.HALT_FILE = saved
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

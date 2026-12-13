@@ -40,3 +40,4 @@ storage/*.jsonl
 nohup.out
 storage/*.lock
 storage/positioning/
+storage/HALT

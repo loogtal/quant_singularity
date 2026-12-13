@@ -7,22 +7,15 @@ This leads to:
   - Missing TP/SL monitoring (positions drift unmanaged)
   - Opening duplicate positions (bot thinks it has no positions)
 
-Solution: on startup, fetch all open positions from Binance and restore them into
-the appropriate portfolio (passive or active) based on the persisted state file.
-
-Priority order for restoring:
-  1. portfolio_snapshot in system_state.json (has full position details)
-  2. Binance API (position size + entry price, but no TP/SL)
-  3. Skip if neither available
+Solution: on startup, restore positions and the cash ledger from the persisted
+state file; then (live only) reconcile_with_exchange() checks the books against
+what Binance actually holds, and the engine latches a halt on any mismatch.
 """
 
 from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Optional
-
-from config.settings import LIVE_MODE
 from core.logger import get_logger
 
 _log = get_logger()
@@ -153,77 +146,49 @@ def sync_positions_from_state(
     return restored
 
 
-def sync_positions_from_binance(
+def reconcile_with_exchange(
     exchange,
     passive_portfolio,
     active_portfolio,
-    state_file: Optional[Path] = None,
-) -> int:
+    balance_tol: float = 0.05,
+) -> list[str]:
+    """Compare the books with what the exchange actually holds.
+
+    Returns one line per mismatch; empty means the books agree. Raises if the
+    exchange can't be read: an unreadable exchange is not evidence either way.
+
+    Positions: net signed size per symbol must match exactly (one-way mode).
+    Balance: USDT margin balance (wallet + unrealised) vs book equity, within
+    balance_tol as a fraction of book equity; 0 skips the balance check.
+
+    This replaces a startup fallback that, when the state file had no positions,
+    adopted whatever Binance held into the active book with no stop — and that
+    never looked at the exchange at all once the state file had any position.
     """
-    Fallback: fetch actual open positions from Binance API and restore them.
-    Used when state file doesn't have position details.
+    books: dict[str, float] = {}
+    for pf in (passive_portfolio, active_portfolio):
+        for p in pf.positions:
+            sign = 1 if p.get("side") == "LONG" else -1
+            books[p["symbol"]] = books.get(p["symbol"], 0.0) + sign * float(p.get("size") or 0)
 
-    Note: Binance only gives us size + entry price, not TP/SL.
-    Assigns positions to active portfolio (intraday assumption).
-    Returns number of positions restored.
-    """
-    if not LIVE_MODE or exchange is None:
-        return 0
-
-    try:
-        positions = exchange.fetch_positions()
-    except Exception as e:
-        _log.warning(f"[PositionSync] Binance fetch failed: {e}")
-        return 0
-
-    restored = 0
-    for pos in positions:
-        contracts = float(pos.get("contracts") or pos.get("positionAmt") or 0)
-        if abs(contracts) < 1e-9:
-            continue   # no position
-
-        sym        = pos.get("symbol") or pos.get("info", {}).get("symbol", "")
-        side_raw   = pos.get("side") or ("long" if contracts > 0 else "short")
-        side       = side_raw.upper()
-        entry      = float(pos.get("entryPrice") or pos.get("info", {}).get("entryPrice") or 0)
-        notional   = abs(contracts) * entry
-
-        # Skip if already tracked
-        if (passive_portfolio.has_open_position(sym) or
-                active_portfolio.has_open_position(sym)):
+    held: dict[str, float] = {}
+    for p in exchange.fetch_positions():
+        n = abs(float(p.get("contracts") or 0))
+        if n == 0:
             continue
+        sign = -1 if (p.get("side") or "").lower() == "short" else 1
+        held[p["symbol"]] = held.get(p["symbol"], 0.0) + sign * n
 
-        pos_dict = {
-            "symbol":          sym,
-            "side":            side,
-            "size":            abs(contracts),
-            "entry_price":     entry,
-            "position_value":  round(notional, 2),
-            "current_price":   entry,
-            "stop_loss":       None,
-            "take_profit":     None,
-            "strategy":        "active",
-            "regime":          "unknown",
-            "opened_at":       time.time(),
-            "min_hold_hours":  0,
-            "max_hold_hours":  0,
-            "trailing_active": False,
-            "leverage":        1,
-            "signal_mode":     "restored",
-            "passive_mode":    "",
-            "_restored":       True,
-            "_no_sl":          True,   # flag: no TP/SL, manage manually
-        }
+    out = []
+    for sym in sorted(set(books) | set(held)):
+        b, h = books.get(sym, 0.0), held.get(sym, 0.0)
+        if round(b - h, 8) != 0:
+            out.append(f"{sym}: books {b:+g}, exchange {h:+g}")
 
-        try:
-            active_portfolio.positions.append(pos_dict)
-            active_portfolio.cash = max(0.0, active_portfolio.cash - notional)
-            restored += 1
-            _log.info(
-                f"[PositionSync] Binance restored {sym} {side} "
-                f"size={abs(contracts)} entry={entry:.4f} (no TP/SL)"
-            )
-        except Exception as e:
-            _log.warning(f"[PositionSync] failed to restore {sym}: {e}")
-
-    return restored
+    if balance_tol > 0:
+        total = float((exchange.fetch_balance().get("USDT") or {}).get("total") or 0)
+        book = passive_portfolio.equity + active_portfolio.equity
+        if book > 0 and abs(total - book) / book > balance_tol:
+            out.append(f"balance: exchange {total:.2f} USDT vs books {book:.2f} "
+                       f"({(total - book) / book:+.1%})")
+    return out
