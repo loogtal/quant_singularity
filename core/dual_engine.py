@@ -455,6 +455,13 @@ class DualEngine:
 
     # ── position close helpers ─────────────────────────────────────────────────
 
+    # Binance taker fee, charged on both legs of a round trip.
+    TAKER_FEE = 0.0004
+
+    @classmethod
+    def _round_trip_fee(cls, notional: float) -> float:
+        return round(float(notional or 0.0) * cls.TAKER_FEE * 2, 4)
+
     def _close_position(
         self,
         portfolio: PortfolioEngine,
@@ -462,11 +469,10 @@ class DualEngine:
         reason: str = "",
     ) -> float:
         pnl = self.broker.close_position(position)
-        # Deduct Binance taker fee (0.04% of notional value, paid on both open and close)
-        fee = round(position.get("position_value", 0.0) * 0.0008, 4)   # 2 × 0.04%
-        pnl = round(pnl - fee, 4)
+        pnl = round(pnl - self._round_trip_fee(position.get("position_value", 0.0)), 4)
         portfolio.close_position(position["symbol"], pnl)
         self.risk_manager.record_trade(position["strategy"], pnl)
+        self.state_manager.increment_trade(won=pnl >= 0)
         # Pass pnl_pct so SymbolEdgeTracker can use Kelly criterion sizing
         pos_val = position.get("position_value", 1.0) or 1.0
         pnl_pct = round(pnl / pos_val, 6)
@@ -605,6 +611,12 @@ class DualEngine:
 
         # Return half the margin + PnL to cash WITHOUT removing the position
         half_value  = round(position["position_value"] / 2, 2)
+        # Charge a full round trip on the half being closed here. _close_position
+        # later charges a round trip on whatever notional is left, so the two
+        # together bill entry+exit on each half exactly once. Without this the
+        # exited half paid nothing at all — every partial exit was free, biasing
+        # both realised PnL and the per-mode edge stats optimistically.
+        pnl = round(pnl - self._round_trip_fee(half_value), 4)
         leverage    = float(position.get("leverage", 1)) or 1.0
         margin      = position.get("margin", position["position_value"] / leverage)
         position["position_value"] = half_value
@@ -627,6 +639,27 @@ class DualEngine:
         self.risk_manager.record_trade(position["strategy"], pnl)
         if position["strategy"] == "active":
             self.active_strategy.record_daily_pnl(pnl)
+
+        # Log the realised half to the trade DB. Deliberately NOT fed to
+        # edge_tracker: the remaining half closes as its own trade, and counting
+        # both would double-count one position in the win-rate/Kelly stats.
+        try:
+            from research.trade_logger import TradeLogger
+            TradeLogger().log_trade({
+                "symbol":      position["symbol"],
+                "side":        position["side"],
+                "entry_price": position.get("entry_price", 0),
+                "exit_price":  position.get("current_price", 0),
+                "qty":         half_size,
+                "pnl":         pnl,
+                "strategy":    position["strategy"],
+                "regime":      position.get("regime") or "unknown",
+                "signal_mode": position.get("signal_mode", ""),
+                "confidence":  position.get("confidence", 0),
+                "reason":      f"PARTIAL_{reason}" if reason else "PARTIAL",
+            })
+        except Exception:
+            self.log.debug("[PartialExit] trade log failed", exc_info=True)
 
         self.log.info(
             f"{position['strategy'].upper()} PARTIAL EXIT | {position['symbol']} | "
@@ -1155,6 +1188,18 @@ class DualEngine:
         new_this_cycle = 0
         MAX_NEW_PER_CYCLE = 2  # prevent opening 4 correlated positions at once
 
+        # B1: EV gate — skip modes with proven negative EV (>=15 trades).
+        # Hoisted out of the symbol loop: it depends only on (mode, regime), so
+        # inside the loop it recomputed the same verdict once per symbol and then
+        # `continue`d instead of abandoning the mode outright.
+        ev = self._mode_ev(active_mode, market_state.get("regime", ""))
+        if ev < -0.002:
+            if self._should_print_cycle():
+                self.log.info(
+                    f"[EVGate] mode={active_mode} EV={ev:.4f} < -0.002 — skipping"
+                )
+            return
+
         for symbol in symbols:
             if new_this_cycle >= MAX_NEW_PER_CYCLE:
                 break
@@ -1170,15 +1215,6 @@ class DualEngine:
             )
             signal["signal_mode"] = active_mode   # tag for adaptive tracking
             if signal["side"] == "HOLD":
-                continue
-
-            # B1: EV gate — skip modes with proven negative EV (≥15 trades)
-            ev = self._mode_ev(active_mode, market_state.get("regime", ""))
-            if ev < -0.002:
-                if self._should_print_cycle():
-                    self.log.info(
-                        f"[EVGate] mode={active_mode} EV={ev:.4f} < -0.002 — skipping"
-                    )
                 continue
 
             # APC: use dynamic confidence threshold (adapts based on rolling win rate)
@@ -1660,52 +1696,81 @@ class DualEngine:
     # ── R:R guardian ────────────────────────────────────────────────────────────
 
     def _enforce_rr_guardian(self) -> None:
-        """Every 50 cycles: ensure evolved params always satisfy minimum R:R ratios.
-        Active must be ≥ 2.5x, Passive must be ≥ 2.0x. Auto-fixes silently."""
+        """Every 50 cycles: quarantine any persisted param set that violates the
+        minimum R:R (active ≥ 2.5x, passive ≥ 2.0x) by reverting it to the known-good
+        DEFAULTS for that strategy.
+
+        This used to synthesise TP = SL x 3.0 instead and push the result straight into
+        the live strategy objects. That was a back door around the Evolution gate: the
+        evolver persists a candidate before the gate runs, so a candidate the gate had
+        just rejected came back through here with only its TP patched — carrying an SL,
+        EMA pair and `sharpe` that were measured against a different TP entirely, and a
+        TP that could sit outside BOUNDS. Reverting to DEFAULTS keeps the rejection
+        meaningful: a genome that fails the gate never reaches a live strategy.
+        """
         if self.cycle % 50 != 0:
             return
         try:
             import json as _json
             from pathlib import Path as _Path
+
+            from self_evolve.strategy_evolver import BOUNDS as _EV_BOUNDS
+            from self_evolve.strategy_evolver import DEFAULTS as _EV_DEFAULTS
+            from self_evolve.strategy_evolver import MIN_RR as _EV_MIN_RR
+
             ev_file = _Path("storage/evolved_params.json")
             if not ev_file.exists():
                 return
             ev = _json.loads(ev_file.read_text())
-            changed = False
+            reverted = []
 
-            a = ev.get("active", {})
-            a_sl = a.get("stop_loss", 0)
-            a_tp = a.get("take_profit", 0)
-            if a_sl > 0 and a_tp > 0:
-                rr_a = a_tp / a_sl
-                if rr_a < 2.5:
-                    ev["active"]["take_profit"] = round(a_sl * 3.0, 5)
-                    self.log.warning(
-                        f"[RRGuardian] Active R:R={rr_a:.2f}x < 2.5x — auto-fixed to 3.0x "
-                        f"(TP={ev['active']['take_profit']})"
-                    )
-                    changed = True
+            for name in ("active", "passive"):
+                params = ev.get(name) or {}
+                sl = params.get("stop_loss") or 0
+                tp = params.get("take_profit") or 0
+                min_rr = _EV_MIN_RR[name]
 
-            p = ev.get("passive", {})
-            p_sl = p.get("stop_loss", 0)
-            p_tp = p.get("take_profit", 0)
-            if p_sl > 0 and p_tp > 0:
-                rr_p = p_tp / p_sl
-                if rr_p < 2.0:
-                    ev["passive"]["take_profit"] = round(p_sl * 3.0, 5)
-                    self.log.warning(
-                        f"[RRGuardian] Passive R:R={rr_p:.2f}x < 2.0x — auto-fixed to 3.0x "
-                        f"(TP={ev['passive']['take_profit']})"
-                    )
-                    changed = True
+                reason = ""
+                if sl <= 0 or tp <= 0:
+                    pass
+                elif tp / sl < min_rr:
+                    reason = f"R:R={tp / sl:.2f}x < {min_rr}x"
+                else:
+                    # Also catch params outside the search space. The old guardian
+                    # synthesised TP = SL x 3.0 with no bounds check, which could
+                    # (and did) leave a TP above BOUNDS' ceiling in the file.
+                    for key, (lo, hi) in _EV_BOUNDS[name].items():
+                        val = params.get(key)
+                        if val is None:
+                            continue
+                        if val < lo or val > hi:
+                            reason = f"{key}={val} outside BOUNDS [{lo}, {hi}]"
+                            break
+                if not reason:
+                    continue
 
-            if changed:
+                ev[name] = dict(_EV_DEFAULTS[name])
+                ev[name]["reverted_at"] = datetime.now(timezone.utc).isoformat()
+                ev[name]["reverted_reason"] = reason
+                reverted.append(name)
+                self.log.warning(
+                    f"[RRGuardian] {name} {reason} — quarantined, reverted to DEFAULTS "
+                    f"(TP={ev[name]['take_profit']} SL={ev[name]['stop_loss']})"
+                )
+
+            if reverted:
                 ev_file.write_text(_json.dumps(ev, indent=2))
-                # Also update live strategy objects so they take effect immediately
-                self.active_strategy.update_params(ev.get("active", {}))
-                self.passive_strategy.update_params(ev.get("passive", {}))
+                # Safe to push: DEFAULTS satisfy the gate by construction.
+                if "active" in reverted:
+                    self.active_strategy.update_params(ev["active"])
+                if "passive" in reverted:
+                    self.passive_strategy.update_params(ev["passive"])
+                # Also clear it from the evolver's in-memory genome, otherwise it
+                # stays the BO baseline and gets re-saved on the next promotion.
+                for name in reverted:
+                    self.strategy_evolver.reset_params(name)
         except Exception:
-            pass
+            self.log.exception("[RRGuardian] failed")
 
     # ── AI Brain + Strategy Lab ─────────────────────────────────────────────────
 
@@ -2120,11 +2185,16 @@ class DualEngine:
             "passive": {
                 "cash":          self.passive_portfolio.cash,
                 "realized_pnl":  self.passive_portfolio.realized_pnl,
+                # initial_cash is the live capital base — the allocator, compound
+                # manager and adaptive controller all move it. Persist it so a
+                # restart doesn't snap it back to the configured seed.
+                "initial_cash":  self.passive_portfolio.initial_cash,
                 "open_positions": self.passive_portfolio.positions,
             },
             "active": {
                 "cash":          self.active_portfolio.cash,
                 "realized_pnl":  self.active_portfolio.realized_pnl,
+                "initial_cash":  self.active_portfolio.initial_cash,
                 "open_positions": self.active_portfolio.positions,
             },
         }
@@ -2132,6 +2202,7 @@ class DualEngine:
     # ── main loop ───────────────────────────────────────────────────────────────
 
     def run(self) -> None:
+        market_state: dict = {}
         while True:
             try:
                 self.cycle += 1
@@ -2377,16 +2448,14 @@ class DualEngine:
                         # vwap_reversal:  Sharpe -6 to -3 across ALL regimes → BANNED
                         # momentum: edge in bull+bear only (direction-guarded below)
                         # funding_arb: structural, always safe to try
-                        _bear_like = current_regime in ("bear", "bear_trend", "sideways")
-                        _bull_like = current_regime in ("bull", "bull_trend")
                         for _fb_mode in ("funding_arb", "momentum", "breakout"):
                             if _fb_mode == route["active_mode"]:
                                 continue
-                            # mean_reversion and vwap_reversal permanently banned
-                            if _bear_like and _fb_mode == "momentum":
-                                pass   # momentum SHORT is fine in bear (direction guard handles LONG block)
-                            if _bull_like and _fb_mode == "momentum":
-                                pass   # momentum LONG is fine in bull
+                            # mean_reversion and vwap_reversal are permanently banned
+                            # (negative Sharpe in every regime) and never appear in
+                            # the fallback list above. momentum is safe in both
+                            # bull and bear here — the per-signal direction guard
+                            # in _open_active_trades blocks the wrong-way side.
                             self._open_active_trades(
                                 active_symbols, market_state,
                                 active_mode=_fb_mode,
@@ -2404,5 +2473,15 @@ class DualEngine:
                 time.sleep(LOOP_DELAY_SECONDS)
 
             except Exception as exc:
-                self.log.error(f"[DualEngine] runtime error: {exc}")
+                # exc_info so the stack is recoverable — a bare str(exc) left
+                # errors like "No ticker for XRP/USDT:USDT" with no call site.
+                self.log.error(f"[DualEngine] runtime error: {exc}", exc_info=True)
+                # The raise aborted the cycle before _persist_state, so state on
+                # disk would otherwise silently drift a cycle behind reality.
+                try:
+                    # `or None` so an early crash doesn't overwrite the last good
+                    # market snapshot with an empty dict.
+                    self._persist_state(market_state or None)
+                except Exception:
+                    self.log.exception("[DualEngine] state persist failed after error")
                 time.sleep(LOOP_DELAY_SECONDS)

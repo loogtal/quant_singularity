@@ -54,12 +54,18 @@ DEFAULTS: dict[str, dict] = {
         "max_hold_days": 14,
     },
     "active": {
-        "take_profit": 0.015,
+        "take_profit": 0.0175,   # 2.5x stop_loss — must satisfy MIN_RR["active"]
         "stop_loss": 0.007,
         "ema_fast": 9,
         "ema_slow": 21,
     },
 }
+
+# Minimum reward/risk a candidate must satisfy to be evaluated at all.
+# Must stay in sync with DualEngine's Evolution gate — that gate is the safety
+# net, this is the constraint. Enforcing it only downstream meant rejected
+# candidates were still persisted to evolved_params.json and reloaded at startup.
+MIN_RR: dict[str, float] = {"passive": 2.0, "active": 2.5}
 
 EVOLUTION_CYCLES  = 80      # how often DualEngine triggers evolution
 CANDIDATES_PER_RUN = 6      # BO iterations per evolution run
@@ -561,6 +567,42 @@ class StrategyEvolver:
             candidate["ema_fast"] = max(lo, slow - max(10, MIN_EMA_GAP + 1))
         return candidate
 
+    @staticmethod
+    def _fix_rr(candidate: dict, strategy: str) -> dict | None:
+        """Repair take_profit/stop_loss so tp/sl >= MIN_RR, staying inside BOUNDS.
+
+        Returns None when the pair cannot be repaired without leaving BOUNDS, so
+        the caller can skip the candidate instead of evaluating a genome that
+        would be rejected downstream.
+
+        Widening tp is preferred over tightening sl: a tighter stop changes the
+        risk profile (more stop-outs), a wider target does not.
+        """
+        min_rr = MIN_RR.get(strategy)
+        if not min_rr:
+            return candidate
+        tp = float(candidate.get("take_profit") or 0.0)
+        sl = float(candidate.get("stop_loss") or 0.0)
+        if tp <= 0 or sl <= 0:
+            return None
+        if tp / sl >= min_rr:
+            return candidate
+
+        tp_lo, tp_hi = BOUNDS[strategy]["take_profit"]
+        sl_lo, sl_hi = BOUNDS[strategy]["stop_loss"]
+
+        widened = round(sl * min_rr, 5)
+        if widened <= tp_hi:
+            candidate["take_profit"] = max(float(tp_lo), widened)
+            return candidate
+
+        tightened = round(tp / min_rr, 5)
+        if tightened >= sl_lo:
+            candidate["stop_loss"] = min(float(sl_hi), tightened)
+            return candidate
+
+        return None
+
     def _mutate(self, strategy: str) -> dict:
         """
         Generate a random candidate within BOUNDS with ema_fast < ema_slow.
@@ -574,7 +616,9 @@ class StrategyEvolver:
             else:
                 candidate[key] = float(rng.uniform(lo, hi))
                 candidate[key] = round(candidate[key], 4)
-        return self._fix_ema(candidate, strategy)
+        return self._fix_rr(self._fix_ema(candidate, strategy), strategy) or dict(
+            DEFAULTS[strategy]
+        )
 
     # ─── main entry point ────────────────────────────────────────────────────
 
@@ -595,7 +639,9 @@ class StrategyEvolver:
         best_candidate: dict | None = None
 
         for _ in range(CANDIDATES_PER_RUN):
-            candidate = self._fix_ema(bo.suggest(), strategy)
+            candidate = self._fix_rr(self._fix_ema(bo.suggest(), strategy), strategy)
+            if candidate is None:
+                continue          # R:R unsatisfiable inside BOUNDS — don't waste a backtest
             sharpe    = self._evaluate_candidate(strategy, symbol, market, candidate)
             bo.observe(candidate, sharpe)
             if sharpe > best_sharpe:
@@ -632,6 +678,18 @@ class StrategyEvolver:
 
     def current_params(self, strategy: str) -> dict:
         return dict(self._params.get(strategy, DEFAULTS[strategy]))
+
+    def reset_params(self, strategy: str) -> dict:
+        """Drop the live genome for `strategy` back to DEFAULTS.
+
+        Called by DualEngine's RRGuardian when a persisted set is quarantined.
+        Without this the guardian would only repair the file while this object
+        kept the bad genome in memory as the next run's BO baseline — and
+        re-saved it on the following promotion.
+        """
+        self._params[strategy] = dict(DEFAULTS[strategy])
+        self._save_params()
+        return dict(self._params[strategy])
 
     def evolution_log(self) -> list[dict]:
         return list(self._evolution_log)

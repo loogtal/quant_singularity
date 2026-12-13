@@ -30,6 +30,10 @@ class DualCapitalAllocator:
         self.active_weight = self._clamp_active_weight(ACTIVE_CAPITAL / starting_total)
         self.last_rebalance_cycle = 0
         self.history: list[dict] = []
+        # Fixed denominators for _score(). Deliberately NOT portfolio.initial_cash,
+        # which this class mutates on every transfer — see _score for why.
+        self._passive_score_base = max(float(PASSIVE_CAPITAL), 1.0)
+        self._active_score_base = max(float(ACTIVE_CAPITAL), 1.0)
 
     def _clamp_active_weight(self, weight: float) -> float:
         floor = max(0.0, min(ACTIVE_MIN_CAPITAL_FRACTION, 1.0))
@@ -41,7 +45,7 @@ class DualCapitalAllocator:
     # draining a starting strategy based on noise.
     _MIN_TRADES_FOR_SCORE = 10
 
-    def _score(self, portfolio, stats: Optional[dict]) -> float:
+    def _score(self, portfolio, stats: Optional[dict], base: float) -> float:
         stats = stats or {}
         trades = int(stats.get("trades", 0) or 0)
         wins = int(stats.get("wins", 0) or 0)
@@ -52,7 +56,12 @@ class DualCapitalAllocator:
 
         winrate = wins / trades
         pnl = float(portfolio.realized_pnl + portfolio.unrealized_pnl)
-        base = max(float(getattr(portfolio, "initial_cash", 0.0)), 1.0)
+        # `base` is the ORIGINAL configured capital, never the live initial_cash.
+        # initial_cash shrinks when this allocator moves cash out, and dividing
+        # cumulative historical pnl by a shrinking base inflates the loss —
+        # which triggered another transfer out. That positive feedback loop
+        # drained the weaker book far faster than its results justified.
+        base = max(float(base), 1.0)
         pnl_return = pnl / base
         confidence = min(trades, 20) / 20
         winrate_score = (winrate - 0.5) * 0.08 * confidence
@@ -70,20 +79,26 @@ class DualCapitalAllocator:
         amount = round(float(amount), 2)
         if amount <= 0:
             return
+        # Capture each book's drawdown BEFORE the cash moves, so it can be
+        # restored afterwards. Resetting the source peak down to current equity
+        # (the old behaviour) erased every real drawdown that preceded the
+        # transfer, leaving DrawdownGuard blind.
+        drawdowns = [
+            (source, min(source.current_drawdown(), 0.99)),
+            (destination, min(destination.current_drawdown(), 0.99)),
+        ]
         source.cash -= amount
         destination.cash += amount
         source.initial_cash = max(1.0, source.initial_cash - amount)
         destination.initial_cash += amount
         source.update_equity()
         destination.update_equity()
-        # Adjust peak_equity so intentional transfers don't trigger DrawdownGuard,
-        # then call update_equity again so self.drawdown reflects the corrected peak.
-        if source._peak_equity > source.equity:
-            source._peak_equity = source.equity
-            source.update_equity()
-        if destination._peak_equity > destination.equity:
-            destination._peak_equity = destination.equity
-            destination.update_equity()
+        # Re-anchor each high-water mark so the transfer itself neither creates
+        # nor erases drawdown. Drawdown is a ratio, so the peak has to scale with
+        # equity — shifting it by the transferred amount would not preserve it.
+        for portfolio, drawdown in drawdowns:
+            portfolio._peak_equity = portfolio.equity / (1.0 - drawdown)
+            portfolio.update_equity()
 
     def _build_status(
         self,
@@ -115,8 +130,12 @@ class DualCapitalAllocator:
         stats: Optional[dict] = None,
     ) -> dict:
         stats = stats or {}
-        passive_score = self._score(passive_portfolio, stats.get("passive"))
-        active_score = self._score(active_portfolio, stats.get("active"))
+        passive_score = self._score(
+            passive_portfolio, stats.get("passive"), self._passive_score_base
+        )
+        active_score = self._score(
+            active_portfolio, stats.get("active"), self._active_score_base
+        )
         return self._build_status(
             passive_portfolio,
             active_portfolio,
@@ -149,8 +168,12 @@ class DualCapitalAllocator:
         stats: Optional[dict] = None,
     ) -> dict:
         stats = stats or {}
-        passive_score = self._score(passive_portfolio, stats.get("passive"))
-        active_score = self._score(active_portfolio, stats.get("active"))
+        passive_score = self._score(
+            passive_portfolio, stats.get("passive"), self._passive_score_base
+        )
+        active_score = self._score(
+            active_portfolio, stats.get("active"), self._active_score_base
+        )
         transfer: dict = {}
 
         if not DYNAMIC_ALLOCATION:

@@ -28,6 +28,51 @@ from core.logger import get_logger
 _log = get_logger()
 
 
+def _restore_cash_ledger(book_snap: dict, portfolio, label: str) -> bool:
+    """Restore cash / realized_pnl / initial_cash for one book from its snapshot.
+
+    Returns True when cash was actually restored, so the caller knows not to
+    deduct position margin a second time.
+
+    Values are sanity-checked before use: a corrupt or half-written state file
+    should leave the book on its configured starting capital rather than on a
+    nonsense balance.
+    """
+    cash = book_snap.get("cash")
+    if cash is None:
+        return False
+    try:
+        cash = float(cash)
+    except (TypeError, ValueError):
+        return False
+    if not (cash == cash) or cash < 0 or cash == float("inf"):   # NaN / negative / inf
+        _log.warning(f"[PositionSync] {label} cash={cash!r} in state is invalid — ignoring")
+        return False
+
+    portfolio.cash = cash
+
+    for key in ("realized_pnl", "initial_cash"):
+        raw = book_snap.get(key)
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val != val:                       # NaN
+            continue
+        if key == "initial_cash" and val <= 0:
+            continue
+        setattr(portfolio, key, val)
+
+    _log.info(
+        f"[PositionSync] restored {label} ledger: cash={round(portfolio.cash, 2)} "
+        f"realized_pnl={round(portfolio.realized_pnl, 2)} "
+        f"capital_base={round(portfolio.initial_cash, 2)}"
+    )
+    return True
+
+
 def sync_positions_from_state(
     state_file: Path,
     passive_portfolio,
@@ -55,10 +100,20 @@ def sync_positions_from_state(
 
     restored = 0
 
-    for pos_list, portfolio, label in [
-        (passive_snap.get("open_positions", []), passive_portfolio, "passive"),
-        (active_snap.get("open_positions",  []), active_portfolio,  "active"),
+    for book_snap, portfolio, label in [
+        (passive_snap, passive_portfolio, "passive"),
+        (active_snap,  active_portfolio,  "active"),
     ]:
+        pos_list = book_snap.get("open_positions", []) or []
+
+        # Restore the CASH LEDGER, not just the positions. This snapshot has always
+        # carried cash/realized_pnl/initial_cash and this function ignored all
+        # three, so every restart silently re-based the book to its configured
+        # starting capital and threw away the realised P&L. The equity curve reset
+        # to par on each restart, which makes it impossible to tell over any
+        # multi-restart window whether the strategy actually has an edge.
+        cash_restored = _restore_cash_ledger(book_snap, portfolio, label)
+
         for pos in pos_list:
             sym = pos.get("symbol")
             if not sym:
@@ -82,7 +137,11 @@ def sync_positions_from_state(
                 margin = pos_copy.get("margin")
                 if margin is None:
                     margin = pos_copy.get("position_value", 0.0) / leverage
-                portfolio.cash = max(0.0, portfolio.cash - margin)
+                if not cash_restored:
+                    # Only carve margin out of cash when we're starting from the
+                    # configured capital. A restored cash figure already had it
+                    # deducted, so doing it again would double-charge the margin.
+                    portfolio.cash = max(0.0, portfolio.cash - margin)
                 restored += 1
                 _log.info(
                     f"[PositionSync] restored {label} {sym} {pos_copy.get('side')} "
