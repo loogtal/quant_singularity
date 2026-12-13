@@ -1892,9 +1892,18 @@ class DualEngine:
 
         market = self.market_state.market
 
+        # Live: the AI brain may only make the bot MORE cautious (pause new
+        # active entries). Steering — regime override, mode ranking, closing a
+        # position — stays a logged suggestion (printed above): an LLM that
+        # reads outside news must not drive real-money trades. Param changes
+        # already go through _apply_params, which only records them in live.
+        steer = not LIVE_MODE
+        if not steer:
+            self.log.info("[AIBrain] live: regime/mode/close suggestions logged, not applied")
+
         # Apply regime override (updates market_state in-place for this cycle)
         regime_override = output.get("regime_override")
-        if regime_override and regime_override != self._prev_regime:
+        if steer and regime_override and regime_override != self._prev_regime:
             self.log.info(
                 f"[AIBrain] regime override: {self._prev_regime} → {regime_override} "
                 f"({output.get('regime_override_reason', '')})"
@@ -1905,7 +1914,7 @@ class DualEngine:
 
         # Apply mode priority to bandit so it learns from AI's suggestion
         mode_priority = output.get("active_mode_priority")
-        if mode_priority and isinstance(mode_priority, list):
+        if steer and mode_priority and isinstance(mode_priority, list):
             self.strategy_bandit.apply_priority_hint(
                 self._prev_regime or "sideways", mode_priority
             )
@@ -1915,7 +1924,7 @@ class DualEngine:
         if dd_action == "pause_active":
             self.log.warning("[AIBrain] drawdown_action=pause_active — blocking new active trades")
             self._active_paused_until = time.time() + 3600  # pause 1 h
-        elif dd_action == "close_passive_weakest":
+        elif steer and dd_action == "close_passive_weakest":
             weakest = min(
                 self.passive_portfolio.positions,
                 key=lambda p: p.get("current_price", p["entry_price"]) / p["entry_price"]

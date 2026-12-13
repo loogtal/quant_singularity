@@ -720,6 +720,52 @@ def test_live_mode_records_candidates_but_never_applies_them():
             de.LIVE_MODE = saved
 
 
+def _brain_engine(output):
+    import logging
+    from types import SimpleNamespace as NS
+
+    calls = []
+    eng = NS(
+        ai_brain=NS(is_available=lambda: True, needs_run=lambda: True, analyze=lambda **_: output),
+        _portfolio_totals=lambda: {"equity": 1.0, "realized_pnl": 0.0, "drawdown": 0.0, "positions": 1},
+        risk_manager=NS(get_strategy_stats=dict),
+        strategy_evolver=NS(current_params=lambda _: {}),
+        lgbm=NS(get_accuracy=lambda _: 0),
+        perf_tracker=NS(summary_for_ai=dict),
+        market_state=NS(market=None),
+        strategy_bandit=NS(apply_priority_hint=lambda *a: calls.append("hint")),
+        passive_portfolio=NS(positions=[{"symbol": "X", "side": "LONG", "entry_price": 10.0, "current_price": 9.0}]),
+        _close_position=lambda *a, **k: calls.append("close"),
+        _prev_regime="sideways", _last_intel=None, _active_paused_until=0.0,
+        log=logging.getLogger("test"),
+    )
+    return eng, calls
+
+
+def test_live_ai_brain_can_only_make_the_bot_more_cautious():
+    import core.dual_engine as de
+
+    steer = {"confidence": 0.9, "regime_override": "bull",
+             "active_mode_priority": ["momentum"], "drawdown_action": "close_passive_weakest"}
+    saved = de.LIVE_MODE
+    try:
+        de.LIVE_MODE = True
+        eng, calls = _brain_engine(steer)
+        de.DualEngine._maybe_run_ai_brain(eng, {"regime": "sideways"})
+        assert calls == [] and eng._prev_regime == "sideways", "live: AI steering is advice only"
+
+        eng, _ = _brain_engine({**steer, "drawdown_action": "pause_active"})
+        de.DualEngine._maybe_run_ai_brain(eng, {"regime": "sideways"})
+        assert eng._active_paused_until > 0, "live: AI may still pause new active entries"
+
+        de.LIVE_MODE = False
+        eng, calls = _brain_engine(steer)
+        de.DualEngine._maybe_run_ai_brain(eng, {"regime": "sideways"})
+        assert calls == ["hint", "close"] and eng._prev_regime == "bull", "paper keeps experimenting"
+    finally:
+        de.LIVE_MODE = saved
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():
