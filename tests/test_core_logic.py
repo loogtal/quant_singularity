@@ -651,6 +651,75 @@ def test_halt_latches_until_a_human_removes_it():
             dr.HALT_FILE = saved
 
 
+# ── strategy versions + approval ─────────────────────────────────────────────
+
+class _temp_versions:
+    """Point the version registry at a temp file (never the bot's real one)."""
+
+    def __enter__(self):
+        import self_evolve.strategy_versions as sv
+        self.saved, self.dir = sv.VERSIONS_FILE, tempfile.TemporaryDirectory()
+        sv.VERSIONS_FILE = Path(self.dir.name) / "strategy_versions.json"
+        return sv
+
+    def __exit__(self, *exc):
+        import self_evolve.strategy_versions as sv
+        sv.VERSIONS_FILE = self.saved
+        self.dir.cleanup()
+
+
+def test_versions_record_approve_and_roll_back():
+    from self_evolve.strategy_evolver import DEFAULTS
+    with _temp_versions() as sv:
+        good = dict(DEFAULTS["active"])
+        better = {**good, "take_profit": 0.02, "sharpe": 1.3, "source": "bayesian_opt"}
+        v1 = sv.propose("active", good, "test")
+        v2 = sv.propose("active", better, "bayesian_opt")
+        assert sv.propose("active", dict(good), "again") == v1        # same params, same id
+        assert sv.live_params("active") is None                      # nothing approved yet
+
+        sv.approve(v2)
+        assert sv.live_params("active")["take_profit"] == 0.02
+        assert "sharpe" not in sv.live_params("active")               # meta stripped
+        sv.approve(v1)                                                # rollback = approve older
+        assert sv.live_params("active") == {k: v for k, v in good.items()}
+        sv.revoke("active")
+        assert sv.live_params("active") is None
+
+        bad = sv.propose("active", {**good, "take_profit": good["stop_loss"]}, "ai_brain_lab")
+        try:
+            sv.approve(bad)
+            raise AssertionError("R:R 1.0 must be refused")
+        except ValueError as exc:
+            assert "R:R" in str(exc)
+
+
+def test_live_mode_records_candidates_but_never_applies_them():
+    import logging
+    from types import SimpleNamespace
+
+    import core.dual_engine as de
+    from self_evolve.strategy_evolver import DEFAULTS
+
+    applied = []
+    strat = SimpleNamespace(update_params=applied.append)
+    eng = SimpleNamespace(passive_strategy=strat, active_strategy=strat, log=logging.getLogger("test"))
+    params = {**DEFAULTS["active"], "take_profit": 0.02}
+    saved = de.LIVE_MODE
+    with _temp_versions() as sv:
+        try:
+            de.LIVE_MODE = True
+            assert de.DualEngine._apply_params(eng, "active", params, "bayesian_opt") is False
+            assert applied == [], "live params must not change without approval"
+            assert [v["source"] for v in sv._load()["versions"]] == ["bayesian_opt"]
+
+            de.LIVE_MODE = False
+            assert de.DualEngine._apply_params(eng, "active", params, "bayesian_opt") is True
+            assert applied == [params], "paper keeps experimenting"
+        finally:
+            de.LIVE_MODE = saved
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

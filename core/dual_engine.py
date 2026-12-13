@@ -16,7 +16,7 @@ from config.dual_settings import (
     PASSIVE_LEVERAGE,
     PASSIVE_MAX_POSITIONS,
 )
-from config.settings import DASHBOARD_ENABLED, LOOP_DELAY_SECONDS, _env_float
+from config.settings import DASHBOARD_ENABLED, LIVE_MODE, LOOP_DELAY_SECONDS, _env_float
 from core.broker import create_broker
 from core.logger import get_logger
 from core.state_manager import StateManager
@@ -36,6 +36,8 @@ from meta.daily_profit_engine import DailyProfitEngine
 from meta.strategy_bandit import DualStrategyBandit
 from models.lgbm_predictor import LGBMPredictor
 from models.drift_detector import DriftDetector
+from self_evolve import strategy_versions
+from self_evolve.strategy_evolver import DEFAULTS as EVOLVER_DEFAULTS
 from self_evolve.strategy_evolver import StrategyEvolver
 from meta.ai_brain import AIBrain
 from risk.symbol_edge import SymbolEdgeTracker
@@ -98,9 +100,15 @@ class DualEngine:
         self.daily_profit       = DailyProfitEngine(ACTIVE_CAPITAL)
         self._last_lgbm_retrain: float = self._load_lgbm_retrain_ts()
 
-        # Seed strategies with any previously evolved params at startup
-        self.passive_strategy.update_params(self.strategy_evolver.current_params("passive"))
-        self.active_strategy.update_params(self.strategy_evolver.current_params("active"))
+        # Seed strategies at startup. Paper: the evolver's latest genome (the AI's
+        # experiment). Live: only the human-approved version, else DEFAULTS —
+        # the paper genome must never reach real money by just flipping LIVE_MODE.
+        for _name, _strat in (("passive", self.passive_strategy), ("active", self.active_strategy)):
+            if LIVE_MODE:
+                _params = strategy_versions.live_params(_name) or dict(EVOLVER_DEFAULTS[_name])
+            else:
+                _params = self.strategy_evolver.current_params(_name)
+            _strat.update_params(_params)
 
         self.edge_tracker    = SymbolEdgeTracker()
         self.ai_brain        = AIBrain()
@@ -1675,8 +1683,7 @@ class DualEngine:
                     f"[Evolution] passive params rejected: TP/SL={ratio:.2f} < 2.0 "
                     f"(TP={tp:.4f} SL={sl:.4f})"
                 )
-            else:
-                self.passive_strategy.update_params(new_p)
+            elif self._apply_params("passive", new_p, "bayesian_opt"):
                 self.log.info(
                     f"[Evolution] passive promoted: "
                     f"TP={new_p.get('take_profit')} SL={new_p.get('stop_loss')} "
@@ -1694,14 +1701,36 @@ class DualEngine:
                     f"[Evolution] active params rejected: TP/SL={ratio:.2f} < 2.5 "
                     f"(TP={tp:.4f} SL={sl:.4f})"
                 )
-            else:
-                self.active_strategy.update_params(new_a)
+            elif self._apply_params("active", new_a, "bayesian_opt"):
                 self.log.info(
                     f"[Evolution] active promoted: "
                     f"TP={new_a.get('take_profit')} SL={new_a.get('stop_loss')} "
                     f"EMA={new_a.get('ema_fast')}/{new_a.get('ema_slow')} "
                     f"sharpe={new_a.get('sharpe')}"
                 )
+
+    # ── strategy versions: the one door from proposal to running strategy ──────
+
+    def _apply_params(self, strategy: str, params: dict, source: str) -> bool:
+        """Record a proposed param set; apply it only in paper mode.
+
+        Live: real-money params change only via
+        `python -m self_evolve.strategy_versions approve <id>` (+ restart).
+        Returns True if the running strategy now uses `params`.
+        """
+        try:
+            vid = strategy_versions.propose(strategy, params, source)
+        except Exception as exc:
+            vid = "?"
+            self.log.warning(f"[Versions] could not record {strategy} candidate: {exc}")
+        if LIVE_MODE:
+            self.log.warning(
+                f"[Versions] {strategy} candidate {vid} from {source} recorded, NOT applied "
+                f"(live) — review: python -m self_evolve.strategy_versions"
+            )
+            return False
+        (self.passive_strategy if strategy == "passive" else self.active_strategy).update_params(params)
+        return True
 
     # ── latched halt + exchange reconciliation ─────────────────────────────────
 
@@ -1797,10 +1826,8 @@ class DualEngine:
             if reverted:
                 ev_file.write_text(_json.dumps(ev, indent=2))
                 # Safe to push: DEFAULTS satisfy the gate by construction.
-                if "active" in reverted:
-                    self.active_strategy.update_params(ev["active"])
-                if "passive" in reverted:
-                    self.passive_strategy.update_params(ev["passive"])
+                for name in reverted:
+                    self._apply_params(name, ev[name], "rr_guardian")
                 # Also clear it from the evolver's in-memory genome, otherwise it
                 # stays the BO baseline and gets re-saved on the next promotion.
                 for name in reverted:
@@ -1905,12 +1932,12 @@ class DualEngine:
         if passive_adj:
             promoted, delta = self.strategy_lab.test_and_promote("passive", passive_adj, market)
             if promoted:
-                self.passive_strategy.update_params(
-                    self.strategy_evolver.current_params("passive")
-                )
-                self.log.info(
-                    f"[StrategyLab] passive AI params promoted Δsharpe={delta:.3f}"
-                )
+                if self._apply_params(
+                    "passive", self.strategy_evolver.current_params("passive"), "ai_brain_lab"
+                ):
+                    self.log.info(
+                        f"[StrategyLab] passive AI params promoted Δsharpe={delta:.3f}"
+                    )
             else:
                 self.log.info(
                     f"[StrategyLab] passive AI params rejected Δsharpe={delta:.3f}"
@@ -1937,8 +1964,8 @@ class DualEngine:
                     sl_s = stored.get("stop_loss")   or 0
                     rr_s = tp_s / sl_s if sl_s > 0 else 0
                     if rr_s >= 2.5:
-                        self.active_strategy.update_params(stored)
-                        self.log.info(f"[StrategyLab] active AI params promoted Δsharpe={delta:.3f}")
+                        if self._apply_params("active", stored, "ai_brain_lab"):
+                            self.log.info(f"[StrategyLab] active AI params promoted Δsharpe={delta:.3f}")
                     else:
                         self.log.warning(
                             f"[StrategyLab] active AI stored params rejected: "
