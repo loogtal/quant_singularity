@@ -833,6 +833,26 @@ def test_safety_alerts_ignore_the_chatty_alert_switch():
     assert len(sent) == 1 and "kill switch" in sent[0], "a halt always reaches you"
 
 
+def test_golive_needs_a_positive_paper_record_per_mode():
+    import sqlite3
+
+    from scripts.golive_check import paper_record
+
+    with tempfile.TemporaryDirectory() as d:
+        db = Path(d) / "trades.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE trades (strategy TEXT, signal_mode TEXT, pnl REAL)")
+        con.executemany("INSERT INTO trades VALUES (?, ?, ?)",
+                        [("active", "mean_reversion", 1.0)] * 30 + [("active", "momentum", -1.0)] * 40
+                        + [("active", "breakout", 5.0)] * 5 + [("passive", "", 2.0)] * 31)
+        con.commit(); con.close()
+        ok, bad = paper_record(db, [("active", "mean_reversion"), ("active", "momentum"),
+                                    ("active", "breakout"), ("passive", "")])
+        assert [o.split(" ")[0] for o in ok] == ["active/mean_reversion", "passive"]
+        assert [b.split(":")[0] for b in bad] == ["active/momentum", "active/breakout"], \
+            "losing, and too few trades, both fail"
+
+
 class _WatchEx:
     """Exchange stub for the watchdog: positions, trigger orders, balance."""
 

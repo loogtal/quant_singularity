@@ -299,6 +299,50 @@ def _check_edge_gate():
     return f"edge_gate: active={'GO' if active_go else 'NO-GO'} passive={'GO' if passive_go else 'NO-GO'}"
 
 
+MIN_PAPER_TRADES = 30
+
+
+def paper_record(db_path, want: list[tuple[str, str]], min_trades: int = MIN_PAPER_TRADES):
+    """Split (engine, mode) pairs into passing / failing on the bot's own paper
+    trades: >= min_trades closed trades and a positive mean PnL. mode "" = whole engine."""
+    import sqlite3
+    con = sqlite3.connect(str(db_path))
+    ok, bad = [], []
+    for engine, mode in want:
+        sql = "SELECT COUNT(*), AVG(pnl) FROM trades WHERE strategy = ?"
+        n, mean = con.execute(sql + (" AND signal_mode = ?" if mode else ""),
+                              (engine, mode) if mode else (engine,)).fetchone()
+        label = f"{engine}/{mode}" if mode else engine
+        if (n or 0) < min_trades or (mean or 0) <= 0:
+            bad.append(f"{label}: {n or 0} paper trades, mean {mean or 0:+.3f} USDT")
+        else:
+            ok.append(f"{label} ({n} trades, mean {mean:+.3f})")
+    con.close()
+    return ok, bad
+
+
+def _check_paper_record():
+    """
+    A backtest GO is not enough: the replay skips most of the bot's live logic
+    (gates, sizing, mode picking), and in Dec 2026 every active mode that the
+    backtest liked still lost money in paper. Each engine/mode live would trade
+    must also have a positive record in the bot's own paper trades.
+    """
+    from config.settings import TRADES_DB
+    from self_evolve import strategy_versions
+    want = []
+    if strategy_versions.live_gate("passive").get("go"):
+        want.append(("passive", ""))
+    want += [("active", m) for m, go in
+             (strategy_versions.live_gate("active").get("modes") or {}).items() if go]
+    if not want:
+        raise ValueError("no approved engine/mode with an edge_gate GO — nothing would trade live")
+    ok, bad = paper_record(TRADES_DB, want)
+    if bad:
+        raise ValueError("paper record too short or losing — " + "; ".join(bad))
+    return "paper record positive: " + ", ".join(ok)
+
+
 # ── print ─────────────────────────────────────────────────────────────────────
 
 def _print_results():
@@ -363,6 +407,7 @@ def main():
 
     print(f"\n  {BOLD}Section 5: Validated Edge (capital-preservation gate){RESET}")
     check("Edge gate GO (real backtest)", _check_edge_gate)
+    check(f"Paper record positive (>= {MIN_PAPER_TRADES} trades)", _check_paper_record)
 
     fails = _print_results()
     sys.exit(1 if fails > 0 else 0)

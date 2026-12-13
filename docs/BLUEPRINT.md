@@ -1,0 +1,199 @@
+# Quant Singularity — Implementation Blueprint
+
+อัปเดต 2026-12-14 · Technical Audit เสร็จแล้ว (artifact แยก) · เอกสารนี้แปลงสเปก "AI Autonomous Trading System" เป็นงานที่ทำได้จริงบน repo นี้
+คำสั่งสำหรับ AI Coding Agent อยู่ใน [CLAUDE.md](../CLAUDE.md)
+
+---
+
+## 0. การตัดสินใจหลัก
+
+| เรื่อง | ตัดสิน | เหตุผล |
+|---|---|---|
+| ต่อยอด หรือ สร้างใหม่ | **ต่อยอด repo นี้** | เส้นทางส่งออเดอร์ live, hard gate, versioning, watchdog เสร็จแล้วพร้อมเทสต์ ถ้าสร้างใหม่ต้องเจอบั๊กชุดเดิมซ้ำ |
+| บทบาท LLM agents | **เสนออย่างเดียว** | ไม่อยู่ในเส้นทางส่งออเดอร์ ทุกข้อเสนอ → version registry → edge_gate → คนอนุมัติ |
+| ฐานข้อมูล | **SQLite + JSON (เขียนแบบ atomic) ต่อไป** | สเปกข้อ 13 ให้เลือกตามจำเป็น เพิ่ม Postgres/Timescale/Redis/Chroma เมื่อมีปัญหาที่ SQLite แก้ไม่ได้จริง |
+| โครงสร้าง process | **bot 1 process + watchdog แยก + collector + watcher (launchd)** | ยังไม่ทำ microservices หรือ event bus จนกว่าจะรันหลายเครื่อง |
+| Exchange | **รอคุณยืนยัน** — ดู 0.1 | สเปกระบุ Binance Global Spot แต่ระบบปัจจุบันเป็น USDT-M Futures |
+
+### 0.1 Spot หรือ Futures (รอตัดสินใจ)
+
+- **Spot**: long-only ไม่มี leverage, liquidation หรือ funding จึงเสี่ยงน้อยที่สุดและตรงสเปก แต่ passive short และ funding_arb ใช้ไม่ได้ และ stop บน Spot เป็น STOP_LOSS_LIMIT/OCO ซึ่งอาจไม่ fill ตอนราคากระโดด
+- **Futures**: คือระบบทั้งหมดที่มีตอนนี้ และเทสต์แล้ว แต่มีความเสี่ยง liquidation
+- **ข้อเสนอ**: ทำ ExchangeAdapter (T3) ก่อน แล้วให้ live ครั้งแรกเป็น Spot long-only ตามสเปก ส่วน Futures อยู่ใน paper ต่อ
+
+---
+
+## 1. สถานะเทียบสเปก (Gap map)
+
+| สเปก | โมดูลปัจจุบัน | สถานะ | ช่องว่าง |
+|---|---|---|---|
+| 2 Data layer | `data/binance_client.py`, `market_data.py`, `websocket_feed.py`, `funding_data.py`, `news_feed.py`, `meta/market_intelligence.py`, `scripts/collect_microstructure.py` | บางส่วน | มีแค่ Binance ยังไม่มี Bitkub/yfinance และยังไม่มี adapter สำหรับเพิ่ม/ถอดแหล่งข้อมูล |
+| 3 Validation | — | **ขาด** | ยังไม่มีชั้นตรวจราคา, timestamp และข้อมูลค้าง ส่วน look-ahead มีกันแล้วเฉพาะใน replay (`PointInTimeMarket`) |
+| 4 Multi-agent | `meta/ai_brain.py` (LLM วันละครั้ง; ใน live เสนออย่างเดียว) | จงใจเลื่อน | สร้างหลังมี edge แล้ว (T6) |
+| 5 Decision | `core/dual_engine.py`, `strategy/*`, `meta/strategy_bandit.py`, gates (APC, LGBM, EV) | มี (rule-based) | รองรับ No-trade แล้ว |
+| 6 Portfolio | `DualCapitalAllocator`, `risk/correlation_filter.py`, `risk/kelly.py` | บางส่วน | ยังไม่มีเพดาน exposure ต่อสินทรัพย์ระดับพอร์ต |
+| 7 Hard risk gate | `risk/live_safety.py`, `risk/dual_risk.py` (HALT latch), `risk/kill_switch.py`, `DualEngine._live_blocked`, `risk/watchdog.py` (process แยก) | ส่วนใหญ่เสร็จ | watchdog ยังไม่มีเพดาน daily loss และ exposure ต่อสินทรัพย์ |
+| 8 Backtest | `scripts/backtest_real_*.py`, `scripts/edge_gate.py` (walk-forward + fee/slippage/funding) | บางส่วน | **replay ยังไม่ผ่าน logic จริงของบอท** (gates, sizing, การเลือกโหมด) ซึ่งเป็นช่องว่างใหญ่ที่สุด ยังไม่มี Monte Carlo |
+| 9 Self-improvement | `self_evolve/strategy_evolver.py`, `strategy_lab.py`, `research/performance_tracker.py`, `trade_logger.py` | บางส่วน | ยังไม่มี reflection และ vector memory (เลื่อนไปก่อน) |
+| 10 Versioning | `self_evolve/strategy_versions.py` (edge_gate ต่อเวอร์ชัน, GO แยกต่อโหมด) | **เสร็จ** | prompt versioning ทำเมื่อมี agent |
+| 11 Execution | `execution/live_broker.py` (clientOrderId idempotent, partial fill, stop บน algo endpoint), `core/position_sync.py` (reconcile) | **เสร็จ (Futures)** | ยังไม่มี Spot adapter และตาราง order lifecycle |
+| 12 Monitoring | `monitoring/dashboard.py` (127.0.0.1), Telegram (critical alert ส่งเสมอ), `scripts/watch_alert.py`, watchdog | บางส่วน | ยังไม่มี alert เมื่อ data feed ค้าง และยังไม่วัด API health/latency |
+| Secrets | macOS Keychain ผ่าน `config/settings.py` | **เสร็จ** | ต้องมี key แยกให้ watchdog (ห้ามถอนเงิน, ผูก IP) |
+| 24/7 + Recovery | launchd KeepAlive, restore state, reconcile ตอน start | เสร็จ (บน Mac) | เครื่องเป็น laptop (sleep/ไฟ/เน็ต) ควรย้ายไป VPS ก่อน live (T8) |
+
+---
+
+### 1.1 หลักฐานจาก paper trading (2026-12-14)
+
+694 เทรดของบอทตัวจริง (19 พ.ค. – 13 ธ.ค. 2026, `storage/trades.db`) **ขาดทุนทุกโหมด**:
+
+| engine/โหมด | เทรด | ชนะ | เฉลี่ย/เทรด (USDT) | t |
+|---|---|---|---|---|
+| active/momentum | 217 | 38% | −0.50 | −2.95 |
+| active/mean_reversion | 82 | 30% | −0.57 | −3.92 |
+| active/vwap_reversal | 60 | 32% | −0.42 | −1.79 |
+| active/funding_arb | 48 | 38% | −0.34 | −2.87 |
+| active/breakout | 15 | 27% | −0.18 | −1.22 |
+| passive | 90 | 19% | −3.53 | −1.05 |
+
+mean_reversion ได้ GO จาก backtest (พารามิเตอร์กว้าง) แต่ขาดทุนใน paper อย่างมีนัยสำคัญ ดังนั้น **backtest GO อย่างเดียวไม่พอ** `golive_check` จึงต้องให้แต่ละโหมดที่จะเทรด live มีประวัติ paper ≥30 เทรดที่ค่าเฉลี่ยเป็นบวกด้วย (เพิ่มแล้ว) เทรดก่อน ธ.ค. ยังไม่ได้หักค่าธรรมเนียม ผลจริงจึงน่าจะแย่กว่านี้
+
+---
+
+## 2. Architecture (เป้าหมาย)
+
+```
+              ┌──────────── market data (ccxt REST + WebSocket) ────────────┐
+              ▼                                                              │
+   data/validation (T2) ──► strategies + decision (core/dual_engine.py)     │
+                                 │  signal — no LLM in this path             │
+                                 ▼                                           │
+                       HARD GATE (in-process, AI cannot change it)          │
+                       LiveSafety · HALT latch · edge_gate GO per mode      │
+                                 │                                           │
+                                 ▼                                           │
+                       ExchangeAdapter (T3) ──► Binance Futures | Spot ◄────┤
+                                                                             │
+   risk/watchdog.py (own process, own key) ── reads the exchange every 60s ─┘
+        breach held 3 checks → HALT + flatten + Telegram
+
+   LLM agent / evolver ──► proposals ──► strategy_versions (candidate)
+                                          │ human: approve = R:R + bounds + edge_gate GO
+                                          ▼
+                                  live params at next restart
+```
+
+---
+
+## 3. Project structure (ส่วนที่เพิ่ม)
+
+```
+exchange/                 ใหม่ (T3)
+  base.py                 ExchangeAdapter protocol
+  binance_futures.py      ย้าย logic จาก execution/live_broker.py
+  binance_spot.py
+data/validation.py        ใหม่ (T2)
+backtest/engine_replay.py ใหม่ (T1) — replay ผ่าน DualEngine ตัวจริง
+storage/orders.db         ใหม่ (T4) — order lifecycle
+```
+
+โฟลเดอร์ที่มีอยู่แล้วไม่ต้องย้าย
+
+---
+
+## 4. Database schema
+
+**มีอยู่แล้ว**
+- `storage/trades.db` — `trades(id, timestamp, symbol, side, entry_price, exit_price, qty, pnl, strategy, regime, …)`
+- `storage/system_state.json` — สถานะและ `portfolio_snapshot` (ใช้ restore และให้ watchdog ใช้เทียบ)
+- `storage/strategy_versions.json` — versions, live, approvals, ผล edge_gate
+- `storage/evolved_params.json`, `storage/HALT`, `storage/orders.jsonl` (log ออเดอร์ live)
+
+**เพิ่ม (T4)**
+
+```sql
+CREATE TABLE orders (
+  client_order_id   TEXT PRIMARY KEY,      -- qs-<uuid>, sent as newClientOrderId
+  exchange_order_id TEXT,
+  symbol            TEXT NOT NULL,
+  side              TEXT NOT NULL,         -- buy | sell
+  type              TEXT NOT NULL,         -- market | limit | stop
+  reduce_only       INTEGER NOT NULL DEFAULT 0,
+  amount            REAL NOT NULL,
+  filled            REAL NOT NULL DEFAULT 0,
+  avg_price         REAL,
+  status            TEXT NOT NULL,         -- intent|sent|open|partial|filled|canceled|rejected|unknown
+  purpose           TEXT,                  -- entry | exit | stop | flatten
+  version_id        TEXT,                  -- strategy version behind it
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX orders_status ON orders(status);
+
+CREATE TABLE recon_log (at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
+```
+
+กฎ: เขียนแถว `intent` **ก่อน** ส่งออเดอร์ ถ้าบอทล่ม ตอน start ต้องเคลียร์ทุกแถวที่เป็น `intent/sent/unknown` ด้วย `fetch_order(clientOrderId)` ก่อนจะเทรดต่อ
+
+---
+
+## 5. Interface contracts
+
+**ExchangeAdapter** (Python Protocol, T3)
+
+| method | คืนค่า | หมายเหตุ |
+|---|---|---|
+| `round_amount(symbol, amount)` | float | ต่ำกว่าขั้นต่ำให้คืน 0 |
+| `place(symbol, side, amount, *, type, price=None, reduce_only=False, client_id)` | Order \| None | idempotent ผ่าน client_id |
+| `find(symbol, client_id)` | Order \| None | ใช้หลัง timeout ก่อนจะส่งซ้ำ |
+| `cancel(symbol, order_id, *, stop=False)` | None | Futures stop อยู่บน algo endpoint |
+| `place_stop(symbol, side, amount, stop_price)` | id \| None | ถ้าตั้ง stop ไม่สำเร็จ ผู้เรียกต้อง flatten |
+| `positions()` | {symbol: signed amount} | Spot อ่านจากยอด base asset |
+| `balance()` | {"total", "free"} | |
+| `open_stops(symbol)` | list[Order] | ให้ watchdog ใช้ |
+
+Order = `{id, client_id, symbol, side, amount, filled, average, status}`
+
+**Hard gate**: ทุก entry ต้องผ่าน `DualEngine._open_position` → `_live_blocked` (edge_gate GO) → `LiveSafety` → adapter ถ้าไม่ผ่านต้องปฏิเสธทันที
+**CLI**: `strategy_versions [list|approve|revoke|propose-defaults]`, `scripts/edge_gate.py`, `scripts/golive_check.py`, `scripts/secrets_to_keychain.py`
+**Dashboard HTTP** (127.0.0.1): `GET /` (HTML), `GET /api/status` (JSON)
+
+---
+
+## 6. Development tasks (ตามลำดับ)
+
+| # | งาน | เกณฑ์ว่าเสร็จ |
+|---|---|---|
+| **T1** | **Backtest = Live logic**: `backtest/engine_replay.py` ใช้ DualEngine ตัวจริงกับ PaperBroker + PointInTimeMarket, ปิด network/AI/websocket ขั้นแรกคือ clock seam (แทน `time.time()`/`datetime.now()` ที่ใช้ตัดสินใจ) ตามด้วย point-in-time scanner, intel และ funding | replay ชุดข้อมูล 30 วันที่ตายตัวได้ trade list ตรง snapshot; มีเทสต์ว่าดึงแท่งอนาคตไม่ได้; edge_gate เลือกใช้ได้ |
+| T2 | **Data validation + feed ค้าง**: `data/validation.py` ตรวจ OHLC, ts เรียงและไม่อยู่ในอนาคต, ช่องว่าง, ticker เทียบ close; ถ้า feed ค้างเกิน N นาที ห้ามเข้าเทรดและส่ง alert | เทสต์ด้วยแท่งเสียแต่ละแบบ |
+| T3 | **ExchangeAdapter + Binance Spot** (หลังคุณตัดสินใจ 0.1) | fake-exchange tests ผ่าน และรันบน Spot testnet ได้ |
+| T4 | **Order lifecycle + crash recovery** (ตาราง `orders`) | fake ที่ kill ระหว่างส่งกับ fill พอ restart แล้วไม่ส่งซ้ำ |
+| T5 | **Monitoring**: feed staleness, API error rate, latency ใน `/api/status` และ Telegram | alert ยิงจริงในเทสต์ด้วย notifier ปลอม |
+| T6 | **Research agent (LLM)**: อ่าน trade memory + backtest แล้วออก candidate version พร้อมเหตุผลและ prompt version | เทสต์ import graph: ห้าม import `execution/` |
+| T7 | **Paper validation**: รัน paper ต่อเนื่อง ≥30 วันด้วยเวอร์ชันที่อนุมัติและได้ GO | expectancy จริงอยู่ในช่วงของ backtest, ไม่มี reconcile mismatch, ไม่มี error ที่ไม่ได้จัดการ |
+| T8 | **Host**: ย้ายไป VPS ที่เปิดตลอด (systemd + secret store ของเครื่อง) | รันต่อเนื่องได้ 7 วันโดยไม่ต้องมีคนแตะ |
+
+---
+
+## 7. เกณฑ์อนุญาตเปิด Live (ต้องพิสูจน์ได้ทุกข้อ)
+
+1. มีเวอร์ชันที่อนุมัติแล้วและได้ edge_gate **GO** บนข้อมูลใหม่ (≥4 windows, total > 0, ≥55% ของ windows กำไร, worst DD < 25%) และ backtest ต้องใช้ logic จริงแล้ว (T1 เสร็จ)
+2. รัน paper เวอร์ชันนั้น ≥30 วัน, expectancy หลังค่าธรรมเนียม ≥ 0, ไม่เคยโดน HALT จาก reconcile (`golive_check` ตรวจแล้ว: แต่ละโหมดต้องมี ≥30 paper trades และค่าเฉลี่ยเป็นบวก)
+3. watchdog รันด้วย API key ของตัวเอง (เทรดได้อย่างเดียว ห้ามถอน และผูก IP) และตั้ง `QS_WATCHDOG_MIN_EQUITY` ให้ตรงกับบัญชีจริง
+4. ทดสอบแจ้งเตือน Telegram แล้วภายใน 24 ชม.
+5. ซ้อม kill switch: สร้าง `storage/HALT` เองแล้วบอทหยุดเปิดเทรด, ทดสอบ watchdog flatten บน testnet
+6. เริ่มด้วยทุนน้อย (เช่น ≤10% ของที่ตั้งใจ) และตั้ง `QS_MAX_LIVE_ORDER_USDT` ให้สัมพันธ์กับทุนนั้น
+7. คนรัน `scripts/golive_check.py` ผ่านทุกข้อ แล้วเปลี่ยน `QS_LIVE_MODE` เอง
+
+---
+
+## 8. เทียบ Roadmap ในสเปก
+
+| Phase | สถานะ |
+|---|---|
+| 1 Foundation | ส่วนใหญ่มีแล้ว เหลือ T2 |
+| 2 Intelligence | rule-based มีแล้ว ส่วน LLM agents ทำใน T6 หลังมี edge |
+| 3 Portfolio & Backtesting | **T1 คืองานถัดไป** |
+| 4 Execution | Futures เสร็จ เหลือ T3/T4 |
+| 5 Self-Improvement | versioning เสร็จ ส่วน reflection/memory ทำทีหลัง |
+| 6 Production | monitoring T5, host T8, เกณฑ์ live ตามข้อ 7 |
