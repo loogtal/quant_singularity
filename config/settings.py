@@ -4,6 +4,8 @@ Paper mode is default; live trading requires explicit opt-in.
 """
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +28,37 @@ def _env_int(key: str, default: int) -> int:
         return int(os.getenv(key, default))
     except (TypeError, ValueError):
         return default
+
+
+# --- Secrets: macOS Keychain (service "quant_singularity"), not .env ---
+# Move them with: python scripts/secrets_to_keychain.py. An env var still wins
+# (CI, another host); the Keychain only fills what the environment lacks.
+KEYCHAIN_SERVICE = "quant_singularity"
+SECRET_KEYS = (
+    "BINANCE_API_KEY", "BINANCE_API_SECRET",
+    "QS_WATCHDOG_API_KEY", "QS_WATCHDOG_API_SECRET",
+    "TELEGRAM_BOT_TOKEN", "DISCORD_WEBHOOK_URL", "ANTHROPIC_API_KEY",
+)
+
+
+def keychain_get(name: str) -> str:
+    if sys.platform != "darwin":
+        return ""
+    try:
+        r = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+for _k in SECRET_KEYS:
+    if not os.environ.get(_k):
+        _v = keychain_get(_k)
+        if _v:
+            os.environ[_k] = _v
 
 
 # --- Mode ---
@@ -94,6 +127,8 @@ WS_SYMBOLS_LIMIT = _env_int("QS_WS_SYMBOLS", 80)
 # --- Dashboard ---
 DASHBOARD_ENABLED = _env_bool("QS_DASHBOARD", True)
 DASHBOARD_PORT = _env_int("QS_DASHBOARD_PORT", 8787)
+# Local only by default: the dashboard has no login and shows the whole portfolio.
+DASHBOARD_HOST = os.getenv("QS_DASHBOARD_HOST", "127.0.0.1")
 
 # --- Funding ---
 USE_FUNDING_ARB = _env_bool("QS_FUNDING_ARB", True)

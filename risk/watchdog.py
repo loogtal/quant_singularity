@@ -153,7 +153,7 @@ def main() -> None:
         nonlocal last_said
         print(f"[watchdog] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
         if msg != last_said:                       # one alert per distinct message
-            alerting._broadcast("🛑 Watchdog", msg, color=15158332)
+            alerting._broadcast("🛑 Watchdog", msg, color=15158332, critical=True)
             last_said = msg
 
     ex = _exchange() if LIVE_MODE else None

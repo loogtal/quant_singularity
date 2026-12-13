@@ -5,7 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
-from config.settings import DASHBOARD_PORT, STATE_FILE, STORAGE_DIR
+from config.settings import DASHBOARD_HOST, DASHBOARD_PORT, STATE_FILE, STORAGE_DIR
 from monitoring.dual_dashboard import normalize_dual_state
 
 
@@ -353,10 +353,10 @@ class DashboardServer:
         # Try preferred port, then scan 8788-8798 for a free one
         for port in range(DASHBOARD_PORT, DASHBOARD_PORT + 10):
             try:
-                srv = HTTPServer(("0.0.0.0", port), DashboardHandler)
+                srv = HTTPServer((DASHBOARD_HOST, port), DashboardHandler)
                 srv.allow_reuse_address = True
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
-                print(f"[Dashboard] http://127.0.0.1:{port}")
+                print(f"[Dashboard] http://{DASHBOARD_HOST}:{port}")
                 return
             except OSError:
                 continue

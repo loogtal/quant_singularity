@@ -19,8 +19,10 @@ class Alerting:
         self.telegram = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
         self._last_locked_day: int = -1   # track which day we sent "LOCKED" alert
 
-    def _broadcast(self, title: str, body: str, color: int = 3447003) -> None:
-        if not self.enabled:
+    def _broadcast(self, title: str, body: str, color: int = 3447003, critical: bool = False) -> None:
+        # QS_ALERTS gates the chatty alerts (trades, summaries). Safety alerts —
+        # halt, watchdog — always go out to whatever channel is configured.
+        if not (self.enabled or critical):
             return
         text = f"{title}\n{body}"
         self.discord.send(title, body, color=color)
@@ -45,7 +47,7 @@ class Alerting:
         )
 
     def halt(self, reason: str):
-        self._broadcast("🛑 HALT", reason, color=15158332)
+        self._broadcast("🛑 HALT", reason, color=15158332, critical=True)
 
     # ── daily target reached → withdrawal notification ────────────────────────
 

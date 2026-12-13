@@ -817,6 +817,22 @@ def test_live_opens_only_engines_and_modes_with_a_go():
         de.LIVE_MODE = saved
 
 
+def test_safety_alerts_ignore_the_chatty_alert_switch():
+    from types import SimpleNamespace
+
+    from monitoring.alerting import Alerting
+
+    sent = []
+    a = Alerting.__new__(Alerting)
+    a.enabled = False                                   # QS_ALERTS=false
+    a.discord = SimpleNamespace(send=lambda *x, **k: None)
+    a.telegram = SimpleNamespace(send=sent.append)
+    a.trade_close("X", "TP", 1.0, 100.0)
+    assert sent == [], "trade alerts stay off"
+    a.halt("kill switch")
+    assert len(sent) == 1 and "kill switch" in sent[0], "a halt always reaches you"
+
+
 class _WatchEx:
     """Exchange stub for the watchdog: positions, trigger orders, balance."""
 
