@@ -468,7 +468,14 @@ class DualEngine:
         position: dict,
         reason: str = "",
     ) -> float:
-        pnl = self.broker.close_position(position)
+        try:
+            pnl = self.broker.close_position(position)
+        except Exception as exc:
+            # Not confirmed closed → it is still open on the exchange. Keep it on
+            # the books; the next cycle retries. Booking it here is how a live
+            # position used to vanish from tracking while still open.
+            self.log.error(f"[Close] {position['symbol']} [{reason}] failed, position kept: {exc}")
+            return 0.0
         pnl = round(pnl - self._round_trip_fee(position.get("position_value", 0.0)), 4)
         portfolio.close_position(position["symbol"], pnl)
         self.risk_manager.record_trade(position["strategy"], pnl)
@@ -606,7 +613,17 @@ class DualEngine:
         # Compute PnL on half the size by temporarily patching position["size"]
         original_size = position["size"]
         position["size"] = half_size
-        pnl = self.broker.close_position(position)
+        try:
+            pnl = self.broker.close_position(position)
+        except Exception as exc:
+            position["size"] = original_size
+            self.log.error(f"[PartialExit] {position['symbol']} failed, position kept: {exc}")
+            return
+        # LiveBroker writes back the size it actually closed (trimmed to the lot
+        # step); PaperBroker leaves it as is.
+        # ponytail: value/margin below still split 50/50 — off by under one lot
+        # step when trimmed; book from the real closed fraction if that matters.
+        half_size = position["size"]
         position["size"] = round(original_size - half_size, 8)
 
         # Return half the margin + PnL to cash WITHOUT removing the position
@@ -992,6 +1009,10 @@ class DualEngine:
         fill = self.broker.execute_order(
             signal["symbol"], signal["side"], size,
             leverage=leverage, stop_loss=signal.get("stop_loss"),
+            # Account-level equity: LiveSafety's floor is a fraction of
+            # INITIAL_CAPITAL (the whole account). Omitting it made LiveSafety
+            # see equity=0 and refuse every live order.
+            equity=self.passive_portfolio.equity + self.active_portfolio.equity,
         )
         if fill is None:
             return False

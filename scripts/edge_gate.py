@@ -18,7 +18,7 @@ A GO requires ALL of:
 
 Usage:
     python scripts/edge_gate.py                  # default quick check
-    python scripts/edge_gate.py --active-months 3 --passive-months 12
+    python scripts/edge_gate.py --active-months 3 --passive-months 18
 """
 
 import argparse
@@ -108,7 +108,7 @@ def main():
     p = argparse.ArgumentParser(description="GO/NO-GO edge gate")
     p.add_argument("--active-months", type=float, default=3.0)
     p.add_argument("--active-window-days", type=float, default=10.0)
-    p.add_argument("--passive-months", type=float, default=12.0)
+    p.add_argument("--passive-months", type=float, default=18.0)  # 18mo -> 5 x 90d windows; 12mo gave only 3 (< MIN_WINDOWS)
     p.add_argument("--passive-window-days", type=float, default=90.0)
     args = p.parse_args()
 

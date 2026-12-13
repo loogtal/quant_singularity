@@ -346,6 +346,213 @@ def test_allocator_score_base_survives_transfers():
     assert before == after, "score must be immune to initial_cash mutation"
 
 
+# ── live broker against a fake exchange ──────────────────────────────────────
+# Paper mode never runs LiveBroker, so every bug below shipped unnoticed.
+
+class _FakeExchange:
+    """Just enough of ccxt's binanceusdm for LiveBroker, with injectable faults.
+    Lot step 0.001 (BTC-like)."""
+
+    def __init__(self, **faults):
+        self.f = {"timeout_after_accept": 0, "fail_before_accept": 0, "fail_close": False,
+                  "fail_leverage": False, "fail_stop": False, "maker_fill": 0.0, **faults}
+        self.orders, self.cancels = [], []
+
+    def load_markets(self):
+        return {}
+
+    def amount_to_precision(self, symbol, amount):
+        import math
+
+        import ccxt
+        v = math.floor(round(amount * 1000, 6)) / 1000
+        if v < 0.001:
+            raise ccxt.InvalidOrder("below min")
+        return f"{v:.3f}"
+
+    def price_to_precision(self, symbol, px):
+        return px
+
+    def set_leverage(self, lev, symbol):
+        import ccxt
+        if self.f["fail_leverage"]:
+            raise ccxt.NetworkError("leverage")
+
+    def fetch_order_book(self, symbol, limit=1):
+        return {"bids": [[100.0, 5]], "asks": [[100.01, 5]]}
+
+    def create_market_order(self, symbol, side, amount, params):
+        import ccxt
+        if params.get("reduceOnly") and self.f["fail_close"]:
+            raise ccxt.NetworkError("close")
+        if self.f["fail_before_accept"]:
+            self.f["fail_before_accept"] -= 1
+            raise ccxt.NetworkError("never reached the exchange")
+        o = {"id": str(len(self.orders) + 1), "clientOrderId": params.get("newClientOrderId"),
+             "type": "market", "amount": amount, "filled": amount, "average": 100.0,
+             "status": "closed", "reduceOnly": bool(params.get("reduceOnly"))}
+        self.orders.append(o)
+        if self.f["timeout_after_accept"]:
+            self.f["timeout_after_accept"] -= 1
+            raise ccxt.RequestTimeout("accepted, reply lost")
+        return o
+
+    def create_order(self, symbol, type, side, amount, price=None, params=None):
+        import ccxt
+        params = params or {}
+        if type == "STOP_MARKET":
+            if self.f["fail_stop"]:
+                raise ccxt.ExchangeError("stop rejected")
+            o = {"id": f"algo{len(self.orders) + 1}", "type": "stop", "status": "open"}
+        else:   # post-only limit: rests, part of it fills
+            o = {"id": str(len(self.orders) + 1), "clientOrderId": params.get("newClientOrderId"),
+                 "type": "limit", "amount": amount, "filled": self.f["maker_fill"],
+                 "average": price, "status": "open"}
+        self.orders.append(o)
+        return o
+
+    def fetch_order(self, id, symbol, params=None):
+        import ccxt
+        cid = (params or {}).get("clientOrderId")
+        for o in self.orders:
+            if (cid and o.get("clientOrderId") == cid) or (id and o["id"] == id):
+                return o
+        raise ccxt.OrderNotFound("-2013 Order does not exist")
+
+    def cancel_order(self, id, symbol, params=None):
+        self.cancels.append((id, params or {}))
+        for o in self.orders:
+            if o["id"] == id:
+                o["status"] = "canceled"
+
+
+def _live_broker(ex):
+    from types import SimpleNamespace
+
+    from execution.live_broker import LiveBroker
+    from risk.live_safety import LiveSafety
+    b = LiveBroker.__new__(LiveBroker)          # skip __init__: it needs real keys
+    b._ex, b.safety, b._leverage_set = ex, LiveSafety(), set()
+    b.market = SimpleNamespace(get_price=lambda s: 100.0)
+    b._log_order = lambda data: None            # keep storage/orders.jsonl clean
+    return b
+
+
+class _patched:
+    """Temporarily override live_broker module constants (no pytest needed)."""
+
+    def __init__(self, **values):
+        self.values, self.saved = values, {}
+
+    def __enter__(self):
+        from execution import live_broker as lb
+        for k, v in self.values.items():
+            self.saved[k] = getattr(lb, k)
+            setattr(lb, k, v)
+
+    def __exit__(self, *exc):
+        from execution import live_broker as lb
+        for k, v in self.saved.items():
+            setattr(lb, k, v)
+
+
+BTC = "BTC/USDT:USDT"
+
+
+def test_live_size_rounds_down_to_lot_step():
+    """ccxt reports a tick size (0.001), not decimals: 0.0157 must send 0.015."""
+    ex = _FakeExchange()
+    b = _live_broker(ex)
+    assert b.execute_order(BTC, "LONG", 0.0157, equity=5000)["size"] == 0.015
+    assert ex.orders[0]["amount"] == 0.015
+    assert b.execute_order(BTC, "LONG", 0.0004, equity=5000) is None   # below min
+    assert len(ex.orders) == 1
+
+
+def test_live_retry_never_duplicates_an_accepted_order():
+    with _patched(RETRY_DELAY_SEC=0):
+        ex = _FakeExchange(timeout_after_accept=1)
+        assert _live_broker(ex).execute_order(BTC, "LONG", 0.01, equity=5000)["size"] == 0.01
+        assert len(ex.orders) == 1, "timeout after accept must be looked up, not resent"
+
+        ex = _FakeExchange(fail_before_accept=1)
+        assert _live_broker(ex).execute_order(BTC, "LONG", 0.01, equity=5000) is not None
+        assert len(ex.orders) == 1, "an order that never arrived is resent exactly once"
+
+
+def test_live_close_failure_keeps_position_and_its_stop():
+    import logging
+    from types import SimpleNamespace
+
+    from core.dual_engine import DualEngine
+    from portfolio.portfolio_engine import PortfolioEngine
+
+    with _patched(RETRY_DELAY_SEC=0):
+        ex = _FakeExchange(fail_close=True)
+        pf = PortfolioEngine(initial_cash=1000)
+        pf.add_position({"symbol": BTC, "side": "LONG", "size": 0.01, "entry_price": 100.0,
+                         "position_value": 1.0, "leverage": 1, "sl_order_id": "algo9",
+                         "strategy": "active"})
+        eng = SimpleNamespace(broker=_live_broker(ex), log=logging.getLogger("test"))
+        DualEngine._close_position(eng, pf, pf.positions[0], reason="TEST")
+        assert pf.has_open_position(BTC), "unconfirmed close must stay on the books"
+        assert ex.cancels == [], "the backstop stop must survive a failed close"
+
+
+def test_live_close_cancels_stop_on_algo_endpoint():
+    """STOP_MARKET lives on Binance's algo endpoint: cancel needs trigger=True."""
+    ex = _FakeExchange()
+    b = _live_broker(ex)
+    pnl = b.close_position({"symbol": BTC, "side": "LONG", "size": 0.01,
+                            "entry_price": 90.0, "sl_order_id": "algo9"})
+    assert ex.orders[0]["reduceOnly"]
+    assert ex.cancels == [("algo9", {"trigger": True})]
+    assert abs(pnl - 0.1) < 1e-9
+
+
+def test_live_entry_aborts_when_leverage_cannot_be_set():
+    ex = _FakeExchange(fail_leverage=True)
+    assert _live_broker(ex).execute_order(BTC, "LONG", 0.01, equity=5000, leverage=2) is None
+    assert ex.orders == []
+
+
+def test_live_entry_flattened_when_stop_cannot_be_placed():
+    ex = _FakeExchange(fail_stop=True)
+    fill = _live_broker(ex).execute_order(BTC, "LONG", 0.01, equity=5000, stop_loss=95.0)
+    assert fill is None
+    assert [o["reduceOnly"] for o in ex.orders if o["type"] == "market"] == [False, True]
+
+
+def test_live_maker_partial_fill_is_kept():
+    with _patched(MAKER_ENTRY=True, MAKER_TIMEOUT_SEC=0.02, MAKER_POLL_SEC=0.01):
+        ex = _FakeExchange(maker_fill=0.004)
+        fill = _live_broker(ex).execute_order(BTC, "LONG", 0.01, equity=5000)
+        assert fill is not None and fill["size"] == 0.004
+        assert ex.cancels == [("1", {})], "a limit cancel must not go to the algo endpoint"
+
+
+def test_open_position_passes_account_equity_to_broker():
+    """Without equity, LiveSafety saw 0 and refused every live order."""
+    from types import SimpleNamespace
+
+    from core.dual_engine import DualEngine
+    from portfolio.portfolio_engine import PortfolioEngine
+
+    seen = {}
+
+    class _Recorder:
+        def execute_order(self, *a, **kw):
+            seen.update(kw)
+            return None
+
+    passive, active = PortfolioEngine(initial_cash=3500), PortfolioEngine(initial_cash=1500)
+    eng = SimpleNamespace(broker=_Recorder(), passive_portfolio=passive, active_portfolio=active)
+    eng._build_position_size = lambda pf, mx, px: DualEngine._build_position_size(eng, pf, mx, px)
+    DualEngine._open_position(eng, active, {"symbol": "X", "side": "LONG", "entry_price": 10.0,
+                                            "max_position_value": 100.0}, "active")
+    assert seen.get("equity") == 5000
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

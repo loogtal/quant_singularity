@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from datetime import datetime, timezone
+
+import ccxt
 
 from config.settings import LIVE_MODE, STORAGE_DIR, _env_bool, _env_float
 from data.binance_client import BinanceClient
@@ -50,7 +53,6 @@ class LiveBroker:
             raise RuntimeError("LiveBroker requires BINANCE_API_KEY and BINANCE_API_SECRET")
 
         self._leverage_set: set[str] = set()   # symbols where leverage already applied
-        self._precision:    dict[str, dict]  = {}  # cached lot-size info
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -64,38 +66,33 @@ class LiveBroker:
         except Exception:
             pass
 
-    def _get_precision(self, symbol: str) -> dict:
-        """Cache lot-size and price-step from Binance market info."""
-        if symbol in self._precision:
-            return self._precision[symbol]
-        try:
-            markets = self._ex.load_markets()
-            info = markets.get(symbol, {})
-            precision = {
-                "amount": info.get("precision", {}).get("amount", 3),
-                "price":  info.get("precision", {}).get("price",  2),
-                "min_qty": float(info.get("limits", {}).get("amount", {}).get("min", 0.001) or 0.001),
-            }
-        except Exception:
-            precision = {"amount": 3, "price": 2, "min_qty": 0.001}
-        self._precision[symbol] = precision
-        return precision
-
     def _round_size(self, symbol: str, size: float) -> float:
-        prec = self._get_precision(symbol)
-        decimals = int(prec["amount"])
-        rounded = round(size, decimals)
-        return max(rounded, prec["min_qty"])
+        """Truncate to the exchange lot step; 0.0 if below the minimum quantity.
 
-    def _set_leverage(self, symbol: str, leverage: int) -> None:
-        """Set leverage once per symbol per session."""
+        Delegates to ccxt. Since ccxt 4.x Binance reports precision as a TICK SIZE
+        (0.001), not a count of decimals; reading it as decimals sent 0.001 BTC for
+        a 0.015 order and 3.0 ETH for 2.6. Never rounds UP: a bigger order than
+        the one the safety check approved is a risk breach.
+        """
+        try:
+            self._ex.load_markets()          # cached by ccxt after the first call
+            return float(self._ex.amount_to_precision(symbol, size))
+        except ccxt.InvalidOrder:
+            return 0.0                       # below min qty
+
+    def _set_leverage(self, symbol: str, leverage: int) -> bool:
+        """Set leverage once per symbol per session. False = do NOT trade:
+        the order would go in at whatever leverage the account last had
+        (Binance Futures defaults to 20x)."""
         if symbol in self._leverage_set:
-            return
+            return True
         try:
             self._ex.set_leverage(leverage, symbol)
             self._leverage_set.add(symbol)
+            return True
         except Exception as e:
-            print(f"[LiveBroker] leverage {leverage}x for {symbol}: {e}")
+            print(f"[LiveBroker] leverage {leverage}x for {symbol} failed — entry aborted: {e}")
+            return False
 
     def _check_spread(self, symbol: str) -> bool:
         """Return True if spread is acceptable, False if too wide."""
@@ -113,20 +110,49 @@ class LiveBroker:
             pass
         return True
 
+    def _find_order(self, symbol: str, client_id: str) -> dict | None:
+        """Look an order up by our client id. None = the exchange never got it.
+        Raises if the exchange can't be asked (then we can't know either way)."""
+        try:
+            o = self._ex.fetch_order(None, symbol, {"clientOrderId": client_id})
+        except ccxt.OrderNotFound:
+            return None
+        status = (o.get("status") or "").lower()
+        if status in ("rejected", "expired") or (
+            status in ("canceled", "cancelled") and not float(o.get("filled") or 0)
+        ):
+            return None
+        return o
+
     def _execute_with_retry(self, symbol: str, order_side: str,
                              size: float, params: dict) -> dict | None:
+        # One client id per intent. A timeout can arrive AFTER Binance accepted
+        # the order, so before every resend we look the order up by this id —
+        # blindly resending turned one timeout into a doubled position.
+        client_id = f"qs-{uuid.uuid4().hex[:24]}"
+        params = {**params, "newClientOrderId": client_id}
         last_err = None
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                order = self._ex.create_market_order(
+                return self._ex.create_market_order(
                     symbol=symbol, side=order_side, amount=size, params=params
                 )
-                return order
             except Exception as e:
                 last_err = e
-                if attempt < MAX_RETRIES:
-                    print(f"[LiveBroker] retry {attempt}/{MAX_RETRIES}: {e}")
-                    time.sleep(RETRY_DELAY_SEC)
+            time.sleep(RETRY_DELAY_SEC)
+            try:
+                found = self._find_order(symbol, client_id)
+            except Exception as e:
+                # Can't tell whether it went through: resending could double the
+                # position, so stop. Reconciliation has to settle it.
+                print(f"[LiveBroker] order {client_id} state UNKNOWN ({e}) — not resending")
+                self._log_order({"symbol": symbol, "side": order_side, "size": size,
+                                 "client_id": client_id, "status": "UNKNOWN",
+                                 "error": str(last_err)})
+                return None
+            if found is not None:
+                return found
+            print(f"[LiveBroker] retry {attempt}/{MAX_RETRIES}: {last_err}")
         print(f"[LiveBroker] all retries failed: {last_err}")
         return None
 
@@ -137,6 +163,7 @@ class LiveBroker:
         Returns the filled order, or None if it never fills (caller SKIPS the trade —
         we do NOT fall back to a taker market order, which would erase the cost saving).
         """
+        client_id = f"qs-{uuid.uuid4().hex[:24]}"
         try:
             ob = self._ex.fetch_order_book(symbol, limit=1)
             bid = ob["bids"][0][0] if ob["bids"] else 0.0
@@ -148,11 +175,17 @@ class LiveBroker:
             px = float(self._ex.price_to_precision(symbol, px))
             order = self._ex.create_order(
                 symbol, "limit", order_side, size, px,
-                params={**params, "postOnly": True},
+                params={**params, "postOnly": True, "newClientOrderId": client_id},
             )
         except Exception as e:
-            print(f"[LiveBroker] maker entry rejected for {symbol}: {e}")
-            return None
+            # The limit may be resting on the book even though the call errored.
+            try:
+                order = self._find_order(symbol, client_id)
+            except Exception:
+                order = None
+            if order is None:
+                print(f"[LiveBroker] maker entry rejected for {symbol}: {e}")
+                return None
 
         oid = order.get("id")
         waited = 0.0
@@ -167,9 +200,18 @@ class LiveBroker:
             if status in ("closed", "filled") and float(o.get("filled", 0)) > 0:
                 return o
             if status in ("canceled", "cancelled", "rejected", "expired"):
-                return None
-        # Timed out unfilled → cancel and skip
-        self.cancel_order(symbol, oid)
+                return o if float(o.get("filled") or 0) > 0 else None
+        # Timed out → cancel, then keep whatever part DID fill. Returning None
+        # here used to leave a partial fill on the exchange that nothing tracked.
+        self.cancel_order(symbol, oid, stop=False)
+        try:
+            o = self._ex.fetch_order(oid, symbol)
+            if float(o.get("filled") or 0) > 0:
+                print(f"[LiveBroker] maker entry for {symbol} partially filled "
+                      f"({o.get('filled')}/{size}) — keeping the filled part")
+                return o
+        except Exception as e:
+            print(f"[LiveBroker] maker entry {oid} state after cancel UNKNOWN: {e}")
         print(f"[LiveBroker] maker entry for {symbol} unfilled in {MAKER_TIMEOUT_SEC:.0f}s — skip")
         return None
 
@@ -208,12 +250,17 @@ class LiveBroker:
             print(f"[LiveBroker] failed to place stop order for {symbol}: {e}")
             return None
 
-    def cancel_order(self, symbol: str, order_id: str | None) -> None:
+    def cancel_order(self, symbol: str, order_id: str | None, stop: bool = True) -> None:
         if not order_id:
             return
         try:
-            self._ex.cancel_order(order_id, symbol)
-            self._log_order({"symbol": symbol, "order_id": order_id, "direction": "STOP_CANCELLED"})
+            # ccxt sends STOP_MARKET to Binance's separate algo-order endpoint, so
+            # cancelling one needs trigger=True. Without it the cancel hit the
+            # regular endpoint, failed, and the old stop stayed live — where it
+            # could close the NEXT position on the same symbol.
+            self._ex.cancel_order(order_id, symbol, {"trigger": True} if stop else {})
+            self._log_order({"symbol": symbol, "order_id": order_id,
+                             "direction": "STOP_CANCELLED" if stop else "CANCELLED"})
         except Exception as e:
             print(f"[LiveBroker] failed to cancel order {order_id} for {symbol}: {e}")
 
@@ -231,6 +278,12 @@ class LiveBroker:
         price = self.get_price(symbol)
         eq    = equity if equity is not None else 0.0
 
+        # Round BEFORE the safety check, so the size it approves is the size sent.
+        size = self._round_size(symbol, size)
+        if size <= 0:
+            print(f"[LiveBroker] {symbol} size below exchange minimum — skip")
+            return None
+
         ok, reason = self.safety.validate_order(symbol, side, size, price, eq)
         if not ok:
             print(f"[LiveBroker] safety blocked: {reason}")
@@ -239,8 +292,8 @@ class LiveBroker:
         if not self._check_spread(symbol):
             return None
 
-        self._set_leverage(symbol, leverage)
-        size        = self._round_size(symbol, size)
+        if not self._set_leverage(symbol, leverage):
+            return None
         order_side  = "buy" if side == "LONG" else "sell"
         if MAKER_ENTRY:
             order = self._maker_entry(symbol, order_side, size, {"reduceOnly": False})
@@ -258,11 +311,16 @@ class LiveBroker:
                                  "status": "FAILED", "error": "retries exhausted"})
                 return None
 
+        filled = float(order.get("filled") or 0)
+        if filled <= 0:
+            self._log_order({"symbol": symbol, "side": side, "size": size,
+                             "order_id": order.get("id"), "status": "NO_FILL"})
+            return None
         fill = float(order.get("average") or order.get("price") or price)
         result = {
             "symbol":    symbol,
             "side":      side,
-            "size":      float(order.get("filled", size)),
+            "size":      filled,
             "price":     round(fill, 8),
             "status":    order.get("status", "FILLED"),
             "timestamp": time.time(),
@@ -272,12 +330,29 @@ class LiveBroker:
 
         # Catastrophic backstop: reduceOnly STOP_MARKET at the initial stop level
         result["sl_order_id"] = self.place_stop_order(symbol, side, result["size"], stop_loss)
+        if stop_loss and not result["sl_order_id"]:
+            # No exchange-side stop = naked through any outage. Undo the entry.
+            print(f"[LiveBroker] no stop for {symbol} — flattening the new position")
+            try:
+                self.close_position({**result, "entry_price": result["price"]})
+                return None
+            except RuntimeError as e:
+                # Couldn't flatten either: hand the fill back so the engine at
+                # least tracks it and its app-level stop manages it.
+                print(f"[LiveBroker] CRITICAL: {symbol} open WITHOUT exchange stop: {e}")
         return result
 
     def close_position(self, position: dict) -> float:
+        """Close `position["size"]` (reduce-only). Raises RuntimeError if the close
+        is not confirmed: the caller must then keep the position on its books.
+
+        Writes the size actually closed back to position["size"] — it can be a
+        little under the request when that isn't on the lot step (partial exits).
+        """
         symbol     = position["symbol"]
-        self.cancel_order(symbol, position.get("sl_order_id"))
         size       = self._round_size(symbol, position["size"])
+        if size <= 0:
+            raise RuntimeError(f"close size {position['size']} for {symbol} below exchange minimum")
         close_side = "sell" if position["side"] == "LONG" else "buy"
         entry      = position["entry_price"]
 
@@ -285,16 +360,23 @@ class LiveBroker:
             symbol, close_side, size, {"reduceOnly": True}
         )
         if order is None:
-            # Emergency: fetch current price for PnL calculation even if close failed
-            exit_price = self.get_price(symbol)
-            print(f"[LiveBroker] WARN: close failed for {symbol} — using market price for PnL")
-        else:
-            exit_price = float(order.get("average") or order.get("price") or self.get_price(symbol))
+            # The old code cancelled the stop first and then reported a PnL here
+            # anyway, so the engine dropped a still-open position that no longer
+            # had a stop. Keep the stop, keep the position, tell the caller.
+            self._log_order({"symbol": symbol, "side": position["side"], "size": size,
+                             "direction": "CLOSE", "status": "FAILED"})
+            raise RuntimeError(f"close of {symbol} not confirmed — position kept, stop left in place")
+
+        # Only now is the backstop stop redundant.
+        self.cancel_order(symbol, position.get("sl_order_id"))
+        exit_price = float(order.get("average") or order.get("price") or self.get_price(symbol))
+        size = float(order.get("filled") or size)
+        position["size"] = size
 
         self._log_order({
             "symbol": symbol, "side": position["side"],
             "size": size, "exit_price": exit_price,
-            "direction": "CLOSE", "status": order.get("status") if order else "FAILED",
+            "direction": "CLOSE", "status": order.get("status"),
         })
 
         if position["side"] == "LONG":

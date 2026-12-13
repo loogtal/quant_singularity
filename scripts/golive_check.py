@@ -279,7 +279,7 @@ def _check_edge_gate():
         return "SKIPPED via QS_SKIP_EDGE_GATE (you are trading without validated edge)"
     from scripts.edge_gate import gate_active, gate_passive
     active_go  = gate_active(2.0, 10.0)
-    passive_go = gate_passive(9.0, 90.0)
+    passive_go = gate_passive(18.0, 90.0)   # 9mo gave 2 windows -> always NO-GO under MIN_WINDOWS=4
     if not (active_go or passive_go):
         raise ValueError(
             "edge_gate: NO-GO for both engines — no validated edge in the current "
