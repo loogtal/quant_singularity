@@ -679,11 +679,13 @@ def test_versions_record_approve_and_roll_back():
         assert sv.live_params("active") is None                      # nothing approved yet
 
         gated = []
-        sv.approve(v2, gate=lambda s, p: gated.append((s, p)) or True)
+        modes = {"momentum": False, "mean_reversion": True}
+        sv.approve(v2, gate=lambda s, p: gated.append((s, p)) or {"go": True, "modes": modes})
         assert gated == [("active", sv.live_params("active"))], "gate runs on the version's own params"
+        assert sv.live_gate("active")["modes"] == modes, "per-mode verdicts reach the live bot"
         assert sv.live_params("active")["take_profit"] == 0.02
         assert "sharpe" not in sv.live_params("active")               # meta stripped
-        sv.approve(v1, gate=lambda s, p: True)                        # rollback = approve older
+        sv.approve(v1, gate=lambda s, p: {"go": True, "modes": {}})   # rollback = approve older
         assert sv.live_params("active") == {k: v for k, v in good.items()}
         sv.revoke("active")
         assert sv.live_params("active") is None
@@ -696,11 +698,12 @@ def test_versions_record_approve_and_roll_back():
             assert "R:R" in str(exc)
 
         try:
-            sv.approve(v2, gate=lambda s, p: False)
+            sv.approve(v2, gate=lambda s, p: {"go": False, "modes": {}})
             raise AssertionError("NO-GO must be refused")
         except ValueError as exc:
             assert "NO-GO" in str(exc)
-        assert sv.live_params("active") is None, "a NO-GO version never goes live"
+        assert sv.live_params("active") is None and sv.live_gate("active") == {}, \
+            "a NO-GO version never goes live"
         assert sv._find(sv._load(), v2)["edge_gate"]["go"] is False, "the NO-GO is on record"
 
 
@@ -772,6 +775,44 @@ def test_live_ai_brain_can_only_make_the_bot_more_cautious():
         eng, calls = _brain_engine(steer)
         de.DualEngine._maybe_run_ai_brain(eng, {"regime": "sideways"})
         assert calls == ["hint", "close"] and eng._prev_regime == "bull", "paper keeps experimenting"
+    finally:
+        de.LIVE_MODE = saved
+
+
+def test_live_opens_only_engines_and_modes_with_a_go():
+    import logging
+    from types import SimpleNamespace
+
+    import core.dual_engine as de
+
+    sized = []
+    eng = SimpleNamespace(
+        _live_gate={"active": {"go": True, "modes": {"mean_reversion": True, "momentum": False}},
+                    "passive": {"go": False}},
+        _build_position_size=lambda *a: sized.append(a) or 0.0,   # reached = gate passed
+        _should_print_cycle=lambda: True, log=logging.getLogger("test"),
+    )
+    eng._live_blocked = lambda s, sig: de.DualEngine._live_blocked(eng, s, sig)
+
+    def sig(mode):
+        return {"symbol": "X", "side": "LONG", "entry_price": 1.0, "signal_mode": mode}
+
+    saved = de.LIVE_MODE
+    try:
+        de.LIVE_MODE = True
+        for strategy, mode in (("active", "momentum"), ("active", "funding_arb"),
+                               ("active", ""), ("passive", "")):
+            assert de.DualEngine._open_position(eng, None, sig(mode), strategy) is False
+        assert sized == [], "NO-GO, untested and untagged entries never reach sizing"
+        de.DualEngine._open_position(eng, None, sig("mean_reversion"), "active")
+        assert len(sized) == 1, "a GO mode trades"
+        eng._live_gate = {}
+        de.DualEngine._open_position(eng, None, sig("mean_reversion"), "active")
+        assert len(sized) == 1, "no approved version: nothing opens"
+
+        de.LIVE_MODE = False
+        de.DualEngine._open_position(eng, None, sig("momentum"), "active")
+        assert len(sized) == 2, "paper keeps trading every mode"
     finally:
         de.LIVE_MODE = saved
 

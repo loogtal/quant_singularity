@@ -4,7 +4,10 @@ human-approved one runs with real money.
 
   paper mode: the evolver / AI brain keep promoting their own params (that is
               the experiment), and each one is recorded here as a candidate.
-  live mode:  strategies run ONLY the approved version (or DEFAULTS if none).
+  live mode:  strategies run ONLY the approved version, and open trades only
+              where its edge_gate said GO: passive as a whole, active per mode
+              (modes the gate doesn't test never trade live). No approved
+              version → that engine opens nothing (DEFAULTS only manage exits).
               New proposals are recorded as candidates and never applied.
 
 Approval needs the promotion criteria (R:R, bounds) AND a GO from the edge_gate
@@ -13,7 +16,8 @@ walk-forward run on that version's own params — a few minutes, fresh data each
 CLI (approval takes effect on the next bot restart):
     python -m self_evolve.strategy_versions                  # list versions
     python -m self_evolve.strategy_versions approve active-3 # rollback: approve an older id (re-gated)
-    python -m self_evolve.strategy_versions revoke active    # back to DEFAULTS
+    python -m self_evolve.strategy_versions revoke active    # live active opens nothing
+    python -m self_evolve.strategy_versions propose-defaults active  # record DEFAULTS to approve
 """
 
 from __future__ import annotations
@@ -69,6 +73,13 @@ def live_params(strategy: str) -> dict | None:
     return next((dict(v["params"]) for v in reg["versions"] if v["id"] == vid), None)
 
 
+def live_gate(strategy: str) -> dict:
+    """The approved version's edge_gate record ({"go", "modes", "at"}), {} if none."""
+    reg = _load()
+    vid = reg["live"].get(strategy)
+    return next((dict(v.get("edge_gate") or {}) for v in reg["versions"] if v["id"] == vid), {})
+
+
 def check(strategy: str, params: dict) -> str | None:
     """Promotion criteria a version must meet. None = OK, else the reason."""
     from self_evolve.strategy_evolver import BOUNDS, MIN_RR
@@ -98,10 +109,11 @@ def approve(vid: str, by: str = "human", gate=_edge_gate) -> dict:
     problem = check(v["strategy"], v["params"])
     if problem:
         raise ValueError(f"{vid} fails promotion criteria: {problem}")
-    go = gate(v["strategy"], v["params"])
+    result = gate(v["strategy"], v["params"])
+    go = result["go"]
     reg = _load()                            # re-read: the bot may have written meanwhile
     v = _find(reg, vid)
-    v["edge_gate"] = {"go": go, "at": _now()}
+    v["edge_gate"] = {**result, "at": _now()}
     if go:
         reg["live"][v["strategy"]] = vid
         reg["approvals"].append({"strategy": v["strategy"], "id": vid, "by": by, "at": _now()})
@@ -129,7 +141,14 @@ def _main(argv: list[str]) -> int:
         return 0
     if argv[:1] == ["revoke"] and len(argv) == 2:
         revoke(argv[1], by=os.environ.get("USER", "human"))
-        print(f"live {argv[1]} now runs DEFAULTS — restart the bot to apply")
+        print(f"live {argv[1]} now opens no trades — restart the bot to apply")
+        return 0
+    if argv[:1] == ["propose-defaults"] and len(argv) == 2:
+        from self_evolve.strategy_evolver import DEFAULTS
+        if argv[1] not in DEFAULTS:
+            print(f"unknown strategy {argv[1]}")
+            return 2
+        print(f"recorded {propose(argv[1], dict(DEFAULTS[argv[1]]), 'defaults')} — approve it to gate it")
         return 0
     if argv:
         print(__doc__)
@@ -139,6 +158,8 @@ def _main(argv: list[str]) -> int:
         mark = "LIVE" if reg["live"].get(v["strategy"]) == v["id"] else "    "
         g = v.get("edge_gate")
         gate = "-" if g is None else ("GO" if g["go"] else "NO-GO")
+        if g and g.get("modes"):
+            gate += " " + ",".join(m for m, ok in g["modes"].items() if ok)
         print(f"{mark} {v['id']:<12} {v['created_at']}  {v['source']:<14} "
               f"sharpe={v['backtest_sharpe']}  gate={gate:<5}  {v['params']}")
     if not reg["versions"]:

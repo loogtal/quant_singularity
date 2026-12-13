@@ -103,9 +103,13 @@ class DualEngine:
         # Seed strategies at startup. Paper: the evolver's latest genome (the AI's
         # experiment). Live: only the human-approved version, else DEFAULTS —
         # the paper genome must never reach real money by just flipping LIVE_MODE.
+        # Live entries also need that version's edge_gate GO (see _live_blocked).
+        self._live_gate: dict = {}
         for _name, _strat in (("passive", self.passive_strategy), ("active", self.active_strategy)):
             if LIVE_MODE:
                 _params = strategy_versions.live_params(_name) or dict(EVOLVER_DEFAULTS[_name])
+                self._live_gate[_name] = strategy_versions.live_gate(_name)
+                self.log.info(f"[EdgeGate] live {_name}: {self._live_gate[_name] or 'no approved GO — opens no trades'}")
             else:
                 _params = self.strategy_evolver.current_params(_name)
             _strat.update_params(_params)
@@ -989,12 +993,29 @@ class DualEngine:
             return 0.0
         return round(min(portfolio.cash, max_size_value) / price, 4)
 
+    def _live_blocked(self, strategy: str, signal: dict) -> str | None:
+        """Why a live entry may not open, or None. Fail-closed: no record = blocked."""
+        gate = self._live_gate.get(strategy) or {}
+        if strategy == "active":
+            mode = signal.get("signal_mode") or "?"
+            if not (gate.get("modes") or {}).get(mode):
+                return f"active mode {mode} has no edge_gate GO"
+        elif not gate.get("go"):
+            return f"{strategy} has no edge_gate GO"
+        return None
+
     def _open_position(
         self,
         portfolio: PortfolioEngine,
         signal: dict,
         strategy: str,
     ) -> bool:
+        if LIVE_MODE:
+            blocked = self._live_blocked(strategy, signal)
+            if blocked:
+                if self._should_print_cycle():
+                    self.log.info(f"[EdgeGate] live entry skipped: {signal['symbol']} — {blocked}")
+                return False
         price = signal["entry_price"]
         size  = self._build_position_size(
             portfolio, signal.get("max_position_value", 0.0), price
