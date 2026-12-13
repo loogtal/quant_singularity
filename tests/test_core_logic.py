@@ -766,6 +766,82 @@ def test_live_ai_brain_can_only_make_the_bot_more_cautious():
         de.LIVE_MODE = saved
 
 
+class _WatchEx:
+    """Exchange stub for the watchdog: positions, trigger orders, balance."""
+
+    def __init__(self, positions, stops, equity=5000.0):
+        self.positions, self.stops, self.equity = positions, stops, equity
+        self.calls = []
+
+    def fetch_positions(self):
+        return [dict(p) for p in self.positions]
+
+    def fetch_open_orders(self, symbol, params=None):
+        assert params == {"trigger": True}
+        return [o for o in self.stops if o["symbol"] == symbol]
+
+    def fetch_balance(self):
+        return {"USDT": {"total": self.equity}}
+
+    def cancel_all_orders(self, symbol):
+        self.calls.append(("cancel", symbol))
+
+    def create_order(self, symbol, type, side, amount, params=None):
+        self.calls.append((symbol, type, side, amount, params))
+        self.positions = [p for p in self.positions if p["symbol"] != symbol]
+
+
+def test_watchdog_flags_unbooked_unstopped_oversized_and_low_equity():
+    from risk.watchdog import booked_positions, find_breaches
+
+    state = {"portfolio_snapshot": {
+        "passive": {"open_positions": [{"symbol": "BNB", "side": "SHORT", "size": 1.0}]},
+        "active":  {"open_positions": [{"symbol": "BTC", "side": "LONG", "size": 0.01}]},
+    }}
+    booked = booked_positions(state)
+    ex = _WatchEx(
+        [{"symbol": "BTC", "side": "long", "contracts": 0.01, "notional": 500},
+         {"symbol": "BNB", "side": "short", "contracts": 1.0, "notional": 450}],
+        [{"symbol": "BTC", "side": "sell", "reduceOnly": True, "amount": 0.01, "info": {}},
+         {"symbol": "BNB", "side": "buy", "reduceOnly": False, "amount": 0, "info": {"closePosition": True}}],
+    )
+    assert find_breaches(ex, booked, 3000, 4000) == {}, "booked + stopped + within limits"
+
+    ex.positions.append({"symbol": "ETH", "side": "long", "contracts": 2.0, "notional": 2600})
+    ex.stops[0]["side"] = "buy"                     # BTC stop on the wrong side: no cover
+    ex.equity = 3900
+    assert sorted(find_breaches(ex, booked, 3000, 4000)) == \
+        ["equity", "nostop:BTC", "nostop:ETH", "notional", "unbooked:ETH"]
+
+    ex = _WatchEx([{"symbol": "BTC", "side": "long", "contracts": 0.02, "notional": 1000}],
+                  [{"symbol": "BTC", "side": "sell", "reduceOnly": True, "amount": 0.02, "info": {}}])
+    assert list(find_breaches(ex, booked, 3000, 4000)) == ["unbooked:BTC"], "bigger than booked"
+
+
+def test_watchdog_flattens_and_halts_only_after_repeated_breach():
+    import risk.dual_risk as dr
+    import risk.watchdog as wd
+
+    ex = _WatchEx([{"symbol": "ETH", "side": "short", "contracts": 2.0, "notional": 2600}], [], equity=1e12)
+    said, strikes = [], {}
+    saved = dr.HALT_FILE
+    with tempfile.TemporaryDirectory() as d:
+        dr.HALT_FILE = Path(d) / "HALT"
+        try:
+            strikes = wd.guard(ex, {}, strikes, said.append)
+            assert ex.calls == [], "one bad reading must never flatten"
+            for _ in range(wd.CONFIRM - 2):
+                strikes = wd.guard(ex, {}, strikes, said.append)
+            assert dr.halt_reason() is None and ex.calls == [], "a passing glitch must not flatten"
+
+            strikes = wd.guard(ex, {}, strikes, said.append)
+            assert ex.calls == [("cancel", "ETH"), ("ETH", "market", "buy", 2.0, {"reduceOnly": True})]
+            assert "watchdog: ETH" in dr.halt_reason() and "flattened" in said[0]
+            assert wd.guard(ex, {}, strikes, said.append) == {}, "flat account: nothing left to flag"
+        finally:
+            dr.HALT_FILE = saved
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():
