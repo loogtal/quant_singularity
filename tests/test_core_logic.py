@@ -1112,6 +1112,72 @@ def test_engine_data_layer_sees_only_the_past_through_the_pit_exchange():
         clock.freeze(None)
 
 
+def _synthetic_recording(path: Path, end_ms: int = 1_735_689_600_000) -> None:
+    """A small random-walk dataset in the recorder's format, enough for every engine part."""
+    import gzip
+    import json
+    import random
+    from data.pit_exchange import TF_MS
+    rng, ohlcv = random.Random(7), {}
+    for sym in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "BNB/USDT:USDT", "XRP/USDT:USDT"):
+        for tf, n in (("15m", 400), ("1h", 200), ("4h", 300), ("1d", 280), ("1w", 50)):
+            px, rows = 100.0, []
+            for i in range(n):
+                o = px
+                px *= 1 + rng.gauss(0, 0.004 * (TF_MS[tf] / TF_MS["15m"]) ** 0.5)
+                rows.append([end_ms - (n - i) * TF_MS[tf], o, max(o, px) * 1.001, min(o, px) * 0.999,
+                             px, rng.uniform(1e3, 1e4)])
+            ohlcv[f"{sym}|{tf}"] = rows
+    funding = {s.split("|")[0]: [[end_ms - k * 8 * 3_600_000, rng.uniform(-3e-4, 3e-4)] for k in range(30, 0, -1)]
+               for s in ohlcv}
+    fg = [[(end_ms - k * 86_400_000) // 1000, rng.randint(10, 90)] for k in range(30, 0, -1)]
+    with gzip.open(path, "wt") as f:
+        json.dump({"ohlcv": ohlcv, "funding": funding, "fear_greed": fg,
+                   "start_ms": end_ms - 86_400_000, "end_ms": end_ms}, f)
+
+
+def test_engine_replay_is_isolated_offline_and_deterministic():
+    """The real DualEngine replayed twice on the same recording gives the same
+    trades and equity, writes only to its temp storage, and cannot reach the network."""
+    import json
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    real = root / "storage"
+    watched = {p: (p.exists(), p.exists() and p.stat().st_mtime)
+               for p in (real / "HALT", real / "trades.db", real / "strategy_versions.json")}
+    tmp = Path(tempfile.mkdtemp(prefix="qs-test-replay-"))
+    _synthetic_recording(tmp / "rec.json.gz")
+    runs = []
+    for k in (1, 2):
+        out = tmp / f"run{k}.json"
+        p = subprocess.run([sys.executable, str(root / "backtest/engine_replay.py"), str(tmp / "rec.json.gz"),
+                            "--days", "0.25", "--out", str(out)],
+                           capture_output=True, text=True, timeout=300, cwd=root)
+        assert p.returncode == 0, p.stderr[-2000:]
+        runs.append(json.loads(out.read_text()))
+    a, b = runs
+    assert a["cycles"] == 25 and a["errors"] == 0, (a["cycles"], a["errors"])
+    assert (a["trades"], a["equity"], a["open_positions"]) == (b["trades"], b["equity"], b["open_positions"])
+    assert Path(a["storage"]) != real and (Path(a["storage"]) / "system_state.json").exists()
+    for path, before in watched.items():
+        assert (path.exists(), path.exists() and path.stat().st_mtime) == before, f"replay touched {path}"
+
+    probe = ("import socket, tempfile; from pathlib import Path; import backtest.engine_replay as r;"
+             "d = Path(tempfile.mkdtemp()); r._isolate(d);"
+             "import config.settings as s; assert not s.LIVE_MODE and s.STORAGE_DIR == d, 'not isolated';"
+             "\ntry:\n socket.create_connection(('127.0.0.1', 9)); print('ONLINE')\n"
+             "except OSError as e:\n print('offline' if 'replay' in str(e) else 'ONLINE')")
+    p = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=60, cwd=root)
+    assert p.stdout.strip() == "offline", p.stdout + p.stderr[-1000:]
+
+    import backtest.engine_replay as engine_replay
+    try:
+        engine_replay._isolate(tmp)
+        raise AssertionError("must refuse once config is imported in this process")
+    except RuntimeError:
+        pass
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

@@ -110,7 +110,8 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 AUTO_TUNE_ENABLED = _env_bool("QS_AUTO_TUNE", True)
 
 # --- Paths ---
-STORAGE_DIR = PROJECT_ROOT / "storage"
+# QS_STORAGE_DIR: replays (backtest/engine_replay.py) point every state file at a temp dir.
+STORAGE_DIR = Path(os.getenv("QS_STORAGE_DIR") or PROJECT_ROOT / "storage")
 TRADES_DB = STORAGE_DIR / "trades.db"
 STATE_FILE = STORAGE_DIR / "system_state.json"
 MODEL_DIR = STORAGE_DIR / "models"

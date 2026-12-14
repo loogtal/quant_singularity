@@ -2,18 +2,14 @@
 
 import sqlite3
 from core import clock
-from pathlib import Path
 
 
 class TradeLogger:
 
     def __init__(self):
 
-        # root project
-        self.project_root = Path(__file__).resolve().parent.parent
-
-        # storage directory
-        self.storage_dir = self.project_root / "storage"
+        from config.settings import STORAGE_DIR
+        self.storage_dir = STORAGE_DIR
 
         # create folder automatically
         self.storage_dir.mkdir(parents=True, exist_ok=True)

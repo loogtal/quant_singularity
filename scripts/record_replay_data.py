@@ -1,7 +1,7 @@
 """Record a fixed dataset for point-in-time replays (data/pit_exchange.py).
 
     python scripts/record_replay_data.py --days 30 --top 25
-    -> storage/replay/<end date>_<days>d.pkl
+    -> storage/replay/<end date>_<days>d.json.gz
 
 Holds, for today's top-N USDT perps by volume plus the coins market intel and
 the engine's priority lists always read: closed OHLCV bars for every timeframe
@@ -10,8 +10,8 @@ and the daily Fear & Greed index. Survivorship: coins delisted before today are
 missing, and the universe is ranked by today's volume, not the past's.
 """
 import argparse
+import gzip
 import json
-import pickle
 import sys
 import urllib.request
 from pathlib import Path
@@ -28,8 +28,8 @@ from meta.market_intelligence import _UNIVERSE
 from scripts.backtest_real_active import _fetch_paginated
 
 # Bars the engine reads before the first replayed bar (largest `limit` any
-# component asks for: passive 1d/4h=260, scanner 1d=220, 1w=40, 15m=120).
-WARMUP = {"15m": 150, "1h": 80, "4h": 270, "1d": 270, "1w": 45}
+# component asks for: passive 1d/4h=260, scanner 1d=220, 1w=40, LGBM retrain 15m=2000).
+WARMUP = {"15m": 2050, "1h": 80, "4h": 270, "1d": 270, "1w": 45}
 ALWAYS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "BNB/USDT:USDT",
           "XRP/USDT:USDT", "LINK/USDT:USDT"]
 
@@ -91,12 +91,13 @@ def main() -> None:
 
     from datetime import datetime, timezone
     end = datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
-    out = a.out or STORAGE_DIR / "replay" / f"{end}_{a.days}d.pkl"
+    out = a.out or STORAGE_DIR / "replay" / f"{end}_{a.days}d.json.gz"
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    with open(tmp, "wb") as f:
-        pickle.dump({"ohlcv": ohlcv, "funding": funding, "fear_greed": fg, "symbols": symbols,
-                     "start_ms": start_ms, "end_ms": now_ms}, f)
+    tmp = out.with_name(out.name + ".tmp")
+    with gzip.open(tmp, "wt") as f:   # plain JSON, read back by data.pit_exchange.load_dataset
+        json.dump({"ohlcv": {f"{s}|{tf}": rows for (s, tf), rows in ohlcv.items()},
+                   "funding": funding, "fear_greed": fg, "symbols": symbols,
+                   "start_ms": start_ms, "end_ms": now_ms}, f)
     tmp.replace(out)
     print(f"saved {out}  ({len(symbols)} symbols, {len(ohlcv)} series, {len(fg)} F&G days)")
 

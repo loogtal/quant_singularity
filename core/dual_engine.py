@@ -1798,13 +1798,13 @@ class DualEngine:
             return
         try:
             import json as _json
-            from pathlib import Path as _Path
 
             from self_evolve.strategy_evolver import BOUNDS as _EV_BOUNDS
             from self_evolve.strategy_evolver import DEFAULTS as _EV_DEFAULTS
             from self_evolve.strategy_evolver import MIN_RR as _EV_MIN_RR
 
-            ev_file = _Path("storage/evolved_params.json")
+            from config.settings import STORAGE_DIR as _SD
+            ev_file = _SD / "evolved_params.json"
             if not ev_file.exists():
                 return
             ev = _json.loads(ev_file.read_text())
@@ -2295,268 +2295,10 @@ class DualEngine:
     # ── main loop ───────────────────────────────────────────────────────────────
 
     def run(self) -> None:
-        market_state: dict = {}
+        self._cycle_market_state: dict = {}
         while True:
             try:
-                self.cycle += 1
-                self._print_cycle_status()
-
-                # ── market intelligence first (cached 10 min) ───────────────────
-                # Fetched before market_state so regime classifier can use it.
-                try:
-                    self._last_intel = self.market_intel.full_context()
-                except Exception as exc:
-                    self.log.warning(f"[MarketIntel] {exc}")
-
-                # Pass intel so regime classifier can fuse macro signals
-                market_state = self.market_state.get_market_state(intel=self._last_intel)
-
-                # ── manage existing positions (trailing stops, TP/SL, EOD close) ──
-                self._manage_open_positions()
-
-                # ── daily loss protection: tighten active stops if cap hit ───────
-                self._enforce_active_daily_loss_protection()
-
-                # ── portfolio-level risk check ──────────────────────────────────
-                portfolio_check = self.risk_manager.check_portfolio(
-                    self.passive_portfolio.equity,
-                    self.active_portfolio.equity,
-                )
-                if portfolio_check["halt"]:
-                    # Latched: the kill switch used to clear itself (it even
-                    # rescaled the capital base from the Binance balance to do
-                    # so). Now only a human resumes trading.
-                    self._halt(portfolio_check["reason"])
-
-                if self.cycle % self.RECON_EVERY_CYCLES == 0:
-                    self._reconcile("periodic")
-
-                _halted = halt_reason()
-                if _halted:
-                    # Open positions were already managed above (stops keep
-                    # running at the normal cadence); only new entries stop.
-                    if self._should_print_cycle():
-                        self.log.warning(f"[HALT] no new trades: {_halted} — rm storage/HALT to resume")
-                    self._persist_state(market_state)
-                    time.sleep(LOOP_DELAY_SECONDS)
-                    continue
-
-                # ── capital rebalance ───────────────────────────────────────────
-                self._rebalance_capital()
-
-                # ── strategy evolution ──────────────────────────────────────────
-                self._maybe_evolve_strategies()
-
-                # ── R:R guardian (every 50 cycles) ─────────────────────────────
-                self._enforce_rr_guardian()
-
-                # ── AI Brain (every 4h, silently skips if no API key) ───────────
-                self._maybe_run_ai_brain(market_state)
-
-                # ── regime routing ──────────────────────────────────────────────
-                route = self.regime_router.route(market_state)
-                raw_regime = market_state.get("regime", "")
-                # Debounce: require 3 consecutive same-regime reads before flipping.
-                # Prevents single-candle spikes from halting all trading.
-                if raw_regime == self._regime_candidate:
-                    self._regime_streak += 1
-                else:
-                    self._regime_candidate = raw_regime
-                    self._regime_streak = 1
-                if self._regime_streak >= 3 or not self._prev_regime:
-                    current_regime = raw_regime
-                else:
-                    current_regime = self._prev_regime
-                if current_regime != self._prev_regime and self._prev_regime:
-                    self._handle_regime_shift(self._prev_regime, current_regime)
-                    self.alerting.regime_change(self._prev_regime, current_regime)
-                self._prev_regime = current_regime
-
-                # LGBM retrain check (now that current_regime is known)
-                self._maybe_retrain_lgbm(current_regime or "global")
-
-                # Save regime-recommended mode before bandit can override it (used as fallback)
-                regime_active_mode = route["active_mode"]
-
-                # Bandit: autonomously select best passive + active modes per regime
-                bandit_passive = self.strategy_bandit.select_passive_mode(
-                    current_regime, route["passive_mode"]
-                )
-                bandit_active  = self.strategy_bandit.select_active_mode(
-                    current_regime, route["active_mode"]
-                )
-                if bandit_active != route["active_mode"] or bandit_passive != route["passive_mode"]:
-                    route = dict(route)
-                    route["active_mode"]  = bandit_active
-                    route["passive_mode"] = bandit_passive
-
-                # Legacy adaptive mode fallback (still used if bandit is in warmup)
-                adaptive = self._best_active_mode(route["active_mode"])
-                if adaptive != route["active_mode"]:
-                    route = dict(route)
-                    route["active_mode"] = adaptive
-
-                self._last_route = route
-                if self._should_print_cycle():
-                    self.log.info(
-                        f"[Regime] {route['reason']} | "
-                        f"passive={route['passive_mode']} "
-                        f"active={route['active_mode']} "
-                        f"size×{route['size_mult']}"
-                    )
-
-                # ── scan — separate universe per strategy ───────────────────────
-                try:
-                    passive_scan = self.scanner.scan_for_passive(top_n=8)
-                    active_scan  = self.scanner.scan_for_active(top_n=15)
-                    passive_symbols = [x["symbol"] for x in passive_scan]
-                    active_symbols  = [x["symbol"] for x in active_scan]
-                    # Funding arb: always prepend high-rate symbols regardless of scanner
-                    # These have STRUCTURAL edge — always worth checking first
-                    if route.get("active_mode") in ("funding_arb", "mean_reversion"):
-                        try:
-                            all_syms = self.scanner._get_universe()
-                            funding_hits = self.scanner.funding_arb.scan_universe(
-                                all_syms, top_n=8
-                            )
-                            funding_syms = [x["symbol"] for x in funding_hits]
-                            active_symbols = list(dict.fromkeys(funding_syms + active_symbols))
-                        except Exception:
-                            pass
-                    # Cross-engine: register scan results with bridge
-                    self.cross_bridge.register_active_scan(active_scan)
-                    self.cross_bridge.register_passive_scan(passive_scan)
-                    # Prepend hot coins from cross-bridge (keep deduped order)
-                    hot_passive = self.cross_bridge.hot_coins_for_passive()
-                    hot_active  = self.cross_bridge.hot_coins_for_active()
-                    passive_symbols = list(dict.fromkeys(hot_passive + passive_symbols))
-                    active_symbols  = list(dict.fromkeys(hot_active  + active_symbols))
-                    # Remove globally avoided symbols (stop-loss flagged by either engine)
-                    avoided = set(self.cross_bridge.avoided_symbols())
-                    passive_symbols = [s for s in passive_symbols if s not in avoided]
-                    active_symbols  = [s for s in active_symbols  if s not in avoided]
-
-                    # Volume anomaly scan: prepend high-volume breakout symbols when in momentum mode
-                    if route.get("active_mode") == "momentum":
-                        try:
-                            anomaly_hits = self.scanner.scan_volume_anomaly(top_n=5)
-                            anomaly_syms = [x["symbol"] for x in anomaly_hits if x["symbol"] not in avoided]
-                            if anomaly_syms:
-                                active_symbols = list(dict.fromkeys(anomaly_syms + active_symbols))
-                        except Exception:
-                            pass
-
-                    # BEAR priority: always check the most liquid SHORT candidates first.
-                    # In BEAR+extreme-fear, BTC/ETH/SOL/BNB have the cleanest downtrends
-                    # and best momentum signal quality. Prepend them so they're always
-                    # evaluated even when the scanner scores other coins higher.
-                    _bear_regime = "bear" in (current_regime or "").lower()
-                    if _bear_regime and route.get("active_mode") == "momentum":
-                        _priority = [
-                            "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT",
-                            "BNB/USDT:USDT", "XRP/USDT:USDT", "LINK/USDT:USDT",
-                        ]
-                        _priority = [s for s in _priority if s not in avoided]
-                        active_symbols = list(dict.fromkeys(_priority + active_symbols))
-
-                    if _bear_regime and route.get("passive_mode") == "short":
-                        _pass_priority = [
-                            "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT",
-                            "BNB/USDT:USDT",
-                        ]
-                        _pass_priority = [s for s in _pass_priority if s not in avoided]
-                        passive_symbols = list(dict.fromkeys(_pass_priority + passive_symbols))
-                except Exception:
-                    # Fallback to general scan
-                    general = [x["symbol"] for x in self.scanner.scan_market()]
-                    passive_symbols = general
-                    active_symbols  = general
-
-                # ── open new trades ─────────────────────────────────────────────
-                dd_factor       = self._drawdown_size_factor()
-                compound_factor = self._compound_size_factor()
-                eff_mult        = round(route["size_mult"] * dd_factor * compound_factor, 3)
-                if (dd_factor < 1.0 or compound_factor > 1.0) and self._should_print_cycle():
-                    self.log.info(
-                        f"[SizingFactors] dd={dd_factor:.2f} compound={compound_factor:.2f} "
-                        f"regime_mult={route['size_mult']} → eff={eff_mult}"
-                    )
-
-                # ── self-healing drawdown mode ──────────────────────────────────
-                # When drawdown >= 10%, restrict active to safest modes only.
-                # When drawdown >= 15%, also cut position sizes to 50% and boost
-                # passive hold threshold (STALE check tightens automatically via
-                # dd_factor = 0.5 already, so we only need mode restriction here).
-                route = self._apply_drawdown_healing(route, dd_factor)
-                self._open_passive_trades(
-                    passive_symbols, market_state,
-                    passive_mode=route["passive_mode"],
-                    size_mult=eff_mult,
-                )
-                positions_before = len(self.active_portfolio.positions)
-                self._open_active_trades(
-                    active_symbols, market_state,
-                    active_mode=route["active_mode"],
-                    size_mult=eff_mult,
-                )
-                # Fallback: if bandit chose a non-regime mode and found no signals, try regime mode
-                # Skip momentum fallback in sideways/bear — it opens LONGs into a downtrend
-                _regime_fallback_ok = not (
-                    current_regime in ("sideways", "bear")
-                    and regime_active_mode == "momentum"
-                )
-                if (
-                    len(self.active_portfolio.positions) == positions_before
-                    and route["active_mode"] != regime_active_mode
-                    and regime_active_mode not in ("skip",)
-                    and _regime_fallback_ok
-                ):
-                    self._open_active_trades(
-                        active_symbols, market_state,
-                        active_mode=regime_active_mode,
-                        size_mult=eff_mult,
-                    )
-
-                # Multi-mode idle fallback: if active has had 0 positions for ≥5 cycles,
-                # sweep remaining modes at 0.8× size — but respect regime direction.
-                if len(self.active_portfolio.positions) == 0:
-                    self._active_idle_cycles += 1
-                    if self._active_idle_cycles >= 5:
-                        if self._active_idle_cycles == 5 or self._active_idle_cycles % 100 == 0:
-                            self.log.info(
-                                f"[ActiveIdle] {self._active_idle_cycles} idle cycles — "
-                                f"trying regime-safe modes at 0.8× size"
-                            )
-                        # Backtest-validated fallback order:
-                        # Only use modes with confirmed positive edge per regime.
-                        # mean_reversion: Sharpe -6 to -1 across ALL regimes → BANNED
-                        # vwap_reversal:  Sharpe -6 to -3 across ALL regimes → BANNED
-                        # momentum: edge in bull+bear only (direction-guarded below)
-                        # funding_arb: structural, always safe to try
-                        for _fb_mode in ("funding_arb", "momentum", "breakout"):
-                            if _fb_mode == route["active_mode"]:
-                                continue
-                            # mean_reversion and vwap_reversal are permanently banned
-                            # (negative Sharpe in every regime) and never appear in
-                            # the fallback list above. momentum is safe in both
-                            # bull and bear here — the per-signal direction guard
-                            # in _open_active_trades blocks the wrong-way side.
-                            self._open_active_trades(
-                                active_symbols, market_state,
-                                active_mode=_fb_mode,
-                                size_mult=round(eff_mult * 0.8, 3),
-                            )
-                            if len(self.active_portfolio.positions) > 0:
-                                self._active_idle_cycles = 0
-                                break
-                else:
-                    self._active_idle_cycles = 0
-
-                # ── hourly report + state persist ───────────────────────────────
-                self._report()
-                self._persist_state(market_state)
-                time.sleep(LOOP_DELAY_SECONDS)
-
+                self._cycle()
             except Exception as exc:
                 # exc_info so the stack is recoverable — a bare str(exc) left
                 # errors like "No ticker for XRP/USDT:USDT" with no call site.
@@ -2566,7 +2308,268 @@ class DualEngine:
                 try:
                     # `or None` so an early crash doesn't overwrite the last good
                     # market snapshot with an empty dict.
-                    self._persist_state(market_state or None)
+                    self._persist_state(self._cycle_market_state or None)
                 except Exception:
                     self.log.exception("[DualEngine] state persist failed after error")
-                time.sleep(LOOP_DELAY_SECONDS)
+            time.sleep(LOOP_DELAY_SECONDS)
+
+    def _cycle(self) -> None:
+        """One pass of the trading loop. run() repeats it on the wall clock;
+        backtest/engine_replay.py calls it at simulated times."""
+        self.cycle += 1
+        self._print_cycle_status()
+
+        # ── market intelligence first (cached 10 min) ───────────────────
+        # Fetched before market_state so regime classifier can use it.
+        try:
+            self._last_intel = self.market_intel.full_context()
+        except Exception as exc:
+            self.log.warning(f"[MarketIntel] {exc}")
+
+        # Pass intel so regime classifier can fuse macro signals
+        market_state = self.market_state.get_market_state(intel=self._last_intel)
+        self._cycle_market_state = market_state
+
+        # ── manage existing positions (trailing stops, TP/SL, EOD close) ──
+        self._manage_open_positions()
+
+        # ── daily loss protection: tighten active stops if cap hit ───────
+        self._enforce_active_daily_loss_protection()
+
+        # ── portfolio-level risk check ──────────────────────────────────
+        portfolio_check = self.risk_manager.check_portfolio(
+            self.passive_portfolio.equity,
+            self.active_portfolio.equity,
+        )
+        if portfolio_check["halt"]:
+            # Latched: the kill switch used to clear itself (it even
+            # rescaled the capital base from the Binance balance to do
+            # so). Now only a human resumes trading.
+            self._halt(portfolio_check["reason"])
+
+        if self.cycle % self.RECON_EVERY_CYCLES == 0:
+            self._reconcile("periodic")
+
+        _halted = halt_reason()
+        if _halted:
+            # Open positions were already managed above (stops keep
+            # running at the normal cadence); only new entries stop.
+            if self._should_print_cycle():
+                self.log.warning(f"[HALT] no new trades: {_halted} — rm storage/HALT to resume")
+            self._persist_state(market_state)
+            return
+
+        # ── capital rebalance ───────────────────────────────────────────
+        self._rebalance_capital()
+
+        # ── strategy evolution ──────────────────────────────────────────
+        self._maybe_evolve_strategies()
+
+        # ── R:R guardian (every 50 cycles) ─────────────────────────────
+        self._enforce_rr_guardian()
+
+        # ── AI Brain (every 4h, silently skips if no API key) ───────────
+        self._maybe_run_ai_brain(market_state)
+
+        # ── regime routing ──────────────────────────────────────────────
+        route = self.regime_router.route(market_state)
+        raw_regime = market_state.get("regime", "")
+        # Debounce: require 3 consecutive same-regime reads before flipping.
+        # Prevents single-candle spikes from halting all trading.
+        if raw_regime == self._regime_candidate:
+            self._regime_streak += 1
+        else:
+            self._regime_candidate = raw_regime
+            self._regime_streak = 1
+        if self._regime_streak >= 3 or not self._prev_regime:
+            current_regime = raw_regime
+        else:
+            current_regime = self._prev_regime
+        if current_regime != self._prev_regime and self._prev_regime:
+            self._handle_regime_shift(self._prev_regime, current_regime)
+            self.alerting.regime_change(self._prev_regime, current_regime)
+        self._prev_regime = current_regime
+
+        # LGBM retrain check (now that current_regime is known)
+        self._maybe_retrain_lgbm(current_regime or "global")
+
+        # Save regime-recommended mode before bandit can override it (used as fallback)
+        regime_active_mode = route["active_mode"]
+
+        # Bandit: autonomously select best passive + active modes per regime
+        bandit_passive = self.strategy_bandit.select_passive_mode(
+            current_regime, route["passive_mode"]
+        )
+        bandit_active  = self.strategy_bandit.select_active_mode(
+            current_regime, route["active_mode"]
+        )
+        if bandit_active != route["active_mode"] or bandit_passive != route["passive_mode"]:
+            route = dict(route)
+            route["active_mode"]  = bandit_active
+            route["passive_mode"] = bandit_passive
+
+        # Legacy adaptive mode fallback (still used if bandit is in warmup)
+        adaptive = self._best_active_mode(route["active_mode"])
+        if adaptive != route["active_mode"]:
+            route = dict(route)
+            route["active_mode"] = adaptive
+
+        self._last_route = route
+        if self._should_print_cycle():
+            self.log.info(
+                f"[Regime] {route['reason']} | "
+                f"passive={route['passive_mode']} "
+                f"active={route['active_mode']} "
+                f"size×{route['size_mult']}"
+            )
+
+        # ── scan — separate universe per strategy ───────────────────────
+        try:
+            passive_scan = self.scanner.scan_for_passive(top_n=8)
+            active_scan  = self.scanner.scan_for_active(top_n=15)
+            passive_symbols = [x["symbol"] for x in passive_scan]
+            active_symbols  = [x["symbol"] for x in active_scan]
+            # Funding arb: always prepend high-rate symbols regardless of scanner
+            # These have STRUCTURAL edge — always worth checking first
+            if route.get("active_mode") in ("funding_arb", "mean_reversion"):
+                try:
+                    all_syms = self.scanner._get_universe()
+                    funding_hits = self.scanner.funding_arb.scan_universe(
+                        all_syms, top_n=8
+                    )
+                    funding_syms = [x["symbol"] for x in funding_hits]
+                    active_symbols = list(dict.fromkeys(funding_syms + active_symbols))
+                except Exception:
+                    pass
+            # Cross-engine: register scan results with bridge
+            self.cross_bridge.register_active_scan(active_scan)
+            self.cross_bridge.register_passive_scan(passive_scan)
+            # Prepend hot coins from cross-bridge (keep deduped order)
+            hot_passive = self.cross_bridge.hot_coins_for_passive()
+            hot_active  = self.cross_bridge.hot_coins_for_active()
+            passive_symbols = list(dict.fromkeys(hot_passive + passive_symbols))
+            active_symbols  = list(dict.fromkeys(hot_active  + active_symbols))
+            # Remove globally avoided symbols (stop-loss flagged by either engine)
+            avoided = set(self.cross_bridge.avoided_symbols())
+            passive_symbols = [s for s in passive_symbols if s not in avoided]
+            active_symbols  = [s for s in active_symbols  if s not in avoided]
+
+            # Volume anomaly scan: prepend high-volume breakout symbols when in momentum mode
+            if route.get("active_mode") == "momentum":
+                try:
+                    anomaly_hits = self.scanner.scan_volume_anomaly(top_n=5)
+                    anomaly_syms = [x["symbol"] for x in anomaly_hits if x["symbol"] not in avoided]
+                    if anomaly_syms:
+                        active_symbols = list(dict.fromkeys(anomaly_syms + active_symbols))
+                except Exception:
+                    pass
+
+            # BEAR priority: always check the most liquid SHORT candidates first.
+            # In BEAR+extreme-fear, BTC/ETH/SOL/BNB have the cleanest downtrends
+            # and best momentum signal quality. Prepend them so they're always
+            # evaluated even when the scanner scores other coins higher.
+            _bear_regime = "bear" in (current_regime or "").lower()
+            if _bear_regime and route.get("active_mode") == "momentum":
+                _priority = [
+                    "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT",
+                    "BNB/USDT:USDT", "XRP/USDT:USDT", "LINK/USDT:USDT",
+                ]
+                _priority = [s for s in _priority if s not in avoided]
+                active_symbols = list(dict.fromkeys(_priority + active_symbols))
+
+            if _bear_regime and route.get("passive_mode") == "short":
+                _pass_priority = [
+                    "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT",
+                    "BNB/USDT:USDT",
+                ]
+                _pass_priority = [s for s in _pass_priority if s not in avoided]
+                passive_symbols = list(dict.fromkeys(_pass_priority + passive_symbols))
+        except Exception:
+            # Fallback to general scan
+            general = [x["symbol"] for x in self.scanner.scan_market()]
+            passive_symbols = general
+            active_symbols  = general
+
+        # ── open new trades ─────────────────────────────────────────────
+        dd_factor       = self._drawdown_size_factor()
+        compound_factor = self._compound_size_factor()
+        eff_mult        = round(route["size_mult"] * dd_factor * compound_factor, 3)
+        if (dd_factor < 1.0 or compound_factor > 1.0) and self._should_print_cycle():
+            self.log.info(
+                f"[SizingFactors] dd={dd_factor:.2f} compound={compound_factor:.2f} "
+                f"regime_mult={route['size_mult']} → eff={eff_mult}"
+            )
+
+        # ── self-healing drawdown mode ──────────────────────────────────
+        # When drawdown >= 10%, restrict active to safest modes only.
+        # When drawdown >= 15%, also cut position sizes to 50% and boost
+        # passive hold threshold (STALE check tightens automatically via
+        # dd_factor = 0.5 already, so we only need mode restriction here).
+        route = self._apply_drawdown_healing(route, dd_factor)
+        self._open_passive_trades(
+            passive_symbols, market_state,
+            passive_mode=route["passive_mode"],
+            size_mult=eff_mult,
+        )
+        positions_before = len(self.active_portfolio.positions)
+        self._open_active_trades(
+            active_symbols, market_state,
+            active_mode=route["active_mode"],
+            size_mult=eff_mult,
+        )
+        # Fallback: if bandit chose a non-regime mode and found no signals, try regime mode
+        # Skip momentum fallback in sideways/bear — it opens LONGs into a downtrend
+        _regime_fallback_ok = not (
+            current_regime in ("sideways", "bear")
+            and regime_active_mode == "momentum"
+        )
+        if (
+            len(self.active_portfolio.positions) == positions_before
+            and route["active_mode"] != regime_active_mode
+            and regime_active_mode not in ("skip",)
+            and _regime_fallback_ok
+        ):
+            self._open_active_trades(
+                active_symbols, market_state,
+                active_mode=regime_active_mode,
+                size_mult=eff_mult,
+            )
+
+        # Multi-mode idle fallback: if active has had 0 positions for ≥5 cycles,
+        # sweep remaining modes at 0.8× size — but respect regime direction.
+        if len(self.active_portfolio.positions) == 0:
+            self._active_idle_cycles += 1
+            if self._active_idle_cycles >= 5:
+                if self._active_idle_cycles == 5 or self._active_idle_cycles % 100 == 0:
+                    self.log.info(
+                        f"[ActiveIdle] {self._active_idle_cycles} idle cycles — "
+                        f"trying regime-safe modes at 0.8× size"
+                    )
+                # Backtest-validated fallback order:
+                # Only use modes with confirmed positive edge per regime.
+                # mean_reversion: Sharpe -6 to -1 across ALL regimes → BANNED
+                # vwap_reversal:  Sharpe -6 to -3 across ALL regimes → BANNED
+                # momentum: edge in bull+bear only (direction-guarded below)
+                # funding_arb: structural, always safe to try
+                for _fb_mode in ("funding_arb", "momentum", "breakout"):
+                    if _fb_mode == route["active_mode"]:
+                        continue
+                    # mean_reversion and vwap_reversal are permanently banned
+                    # (negative Sharpe in every regime) and never appear in
+                    # the fallback list above. momentum is safe in both
+                    # bull and bear here — the per-signal direction guard
+                    # in _open_active_trades blocks the wrong-way side.
+                    self._open_active_trades(
+                        active_symbols, market_state,
+                        active_mode=_fb_mode,
+                        size_mult=round(eff_mult * 0.8, 3),
+                    )
+                    if len(self.active_portfolio.positions) > 0:
+                        self._active_idle_cycles = 0
+                        break
+        else:
+            self._active_idle_cycles = 0
+
+        # ── hourly report + state persist ───────────────────────────────
+        self._report()
+        self._persist_state(market_state)

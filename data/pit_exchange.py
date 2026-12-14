@@ -16,9 +16,11 @@ object. Every answer is what was known at core.clock.now():
     they raise NotSupported and callers fall back to neutral, as on an API error.
 
 Survivorship: a dataset recorded today only holds symbols listed today.
-Record one with scripts/record_replay_data.py.
+Record one with scripts/record_replay_data.py; read it with load_dataset().
 """
 import bisect
+import gzip
+import json
 
 import ccxt
 
@@ -101,6 +103,14 @@ class PitExchange:
     fetch_long_short_ratio = fapiDataGetTakerBuySellVol = _no_history
     # Replays trade through PaperBroker; anything account-side must never get here.
     fetch_balance = fetch_positions = fetch_open_orders = create_order = cancel_order = _no_history
+
+
+def load_dataset(path) -> dict:
+    """Read a recording: gzipped JSON (plain data, nothing executable), ohlcv keys "SYMBOL|tf"."""
+    with gzip.open(path, "rt") as f:
+        ds = json.load(f)
+    ds["ohlcv"] = {tuple(k.split("|")): v for k, v in ds["ohlcv"].items()}
+    return ds
 
 
 def install(ex: PitExchange) -> None:
