@@ -17,11 +17,10 @@ from single-candle anomalies.
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-import time
 from collections import deque
-from datetime import datetime, timezone
 from typing import Optional
 
 import numpy as np
@@ -110,7 +109,7 @@ class DriftDetector:
                 "consecutive_red": self._consecutive_red,
                 "last_psi":        round(self._last_psi, 4),
                 "drift_status":    self._drift_status,
-                "saved_at":        datetime.now(timezone.utc).isoformat(),
+                "saved_at":        clock.utcnow().isoformat(),
             }
             if self._reference is not None:
                 # Persist a representative sample (every 4th row, max 100 rows)
@@ -183,7 +182,7 @@ class DriftDetector:
 
     def should_retrain(self) -> bool:
         """Returns True when drift is severe enough and cooldown has passed."""
-        if time.time() - self._last_retrain_ts < RETRAIN_COOLDOWN:
+        if clock.now() - self._last_retrain_ts < RETRAIN_COOLDOWN:
             return False
         # PSI-based trigger
         if self._consecutive_red >= MIN_CONSECUTIVE:
@@ -196,7 +195,7 @@ class DriftDetector:
 
     def reset(self) -> None:
         """Call after a successful retrain."""
-        self._last_retrain_ts  = time.time()
+        self._last_retrain_ts  = clock.now()
         self._consecutive_red  = 0
         self._recent.clear()
         self._predictions.clear()

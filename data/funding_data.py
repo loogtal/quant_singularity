@@ -1,6 +1,6 @@
 """Binance USDT-M perpetual funding rates."""
 
-import time
+from core import clock
 from typing import Any
 
 from data.binance_client import BinanceClient
@@ -17,7 +17,7 @@ class FundingData:
         self.client = BinanceClient()
 
     def get_funding(self, symbol: str) -> dict[str, Any]:
-        now = time.time()
+        now = clock.now()
         cached = FundingData._cache.get(symbol)
         if cached and (now - cached[0]) < self.CACHE_TTL:
             return cached[1]

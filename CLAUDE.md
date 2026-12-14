@@ -14,7 +14,7 @@ The plan and task list are in docs/BLUEPRINT.md §6. Python: `.venv/bin/python`.
 6. **Close before cancelling the stop.** If a close fails, keep the position and its stop on the books.
 7. **Secrets live in the macOS Keychain** (service `quant_singularity`), loaded by `config/settings.py`. Never put a secret in code, logs, tests, commits or prompts. Never print `.env` values.
 8. **Backtests must not see the future.** Data goes through `PointInTimeMarket`, and fees, slippage and funding are always charged.
-   Trading code reads time only through `core.clock` (`now()`/`utcnow()`), never `time.time()` or `datetime.now()`. Only replays call `clock.freeze()`, never the bot process.
+   Trading code reads time only through `core.clock` (`now()`/`utcnow()`), never `time.time()` or `datetime.now()`. Only replays call `clock.freeze()`, never the bot process. Replays reach market data only through `data/pit_exchange.py`, which shows a bar only after it has closed (`open + timeframe <= now`).
 9. **Paper is the default.** Never set `QS_LIVE_MODE=true`, place real orders, or use mainnet keys in tests.
 
 ## Coding standards

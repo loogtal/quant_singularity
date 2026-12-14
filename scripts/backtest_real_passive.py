@@ -27,7 +27,7 @@ import numpy as np
 
 import strategy.passive_strategy as PS
 from core.trade_manager import TradeManager
-from scripts.backtest_real_active import PointInTimeMarket, _fetch_paginated
+from scripts.backtest_real_active import _TF_MS, PointInTimeMarket, _fetch_paginated
 from scripts.backtest_dual import TAKER_FEE, SLIPPAGE, FUNDING_8H, _daily_metrics, _max_drawdown
 from meta.regime_classifier import RegimeClassifier
 from config.dual_settings import (
@@ -91,7 +91,7 @@ def replay(data: dict, symbols: list[str],
             continue
         if end_ms is not None and now_ms > end_ms:
             break
-        adapter.now_ms = now_ms
+        adapter.now_ms = now_ms + _TF_MS["1d"]   # decide at the close of day i
 
         # regime from 1d closes up to now
         closes_now = base[base["timestamp"] <= now_ms]["close"].values

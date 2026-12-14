@@ -1,6 +1,6 @@
 """Binance USDT-M futures client via CCXT."""
 
-import time
+from core import clock
 
 import ccxt
 
@@ -59,13 +59,13 @@ class BinanceClient:
                 # Update cache on success
                 BinanceClient._ticker_cache[symbol] = {
                     "ticker": ticker,
-                    "ts": time.time(),
+                    "ts": clock.now(),
                 }
                 return ticker
             except Exception:
                 # Return cached ticker if fresh enough
                 cached = BinanceClient._ticker_cache.get(symbol)
-                if cached and (time.time() - cached["ts"]) < self._TICKER_CACHE_TTL:
+                if cached and (clock.now() - cached["ts"]) < self._TICKER_CACHE_TTL:
                     return cached["ticker"]
         raise ConnectionError(f"No ticker for {symbol}")
 

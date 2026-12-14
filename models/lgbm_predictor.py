@@ -12,10 +12,10 @@ Auto-retrain triggered when holdout accuracy drops below ACCURACY_THRESHOLD.
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
 import warnings
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -107,7 +107,7 @@ def extract_features(
     hour: Optional[int] = None,
 ) -> np.ndarray:
     if hour is None:
-        hour = datetime.now(timezone.utc).hour
+        hour = clock.utcnow().hour
 
     last = float(closes[-1])
 

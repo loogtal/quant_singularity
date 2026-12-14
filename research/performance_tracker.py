@@ -8,10 +8,10 @@ Persisted to storage/perf_timeseries.json (rolling 90 days).
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
 import math
-from datetime import datetime, timezone
 
 from config.settings import STORAGE_DIR
 
@@ -53,7 +53,7 @@ class PerformanceTracker:
         lgbm_accuracy: float,
         regime: str,
     ) -> None:
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        date_str = clock.utcnow().strftime("%Y-%m-%d")
         if self._records and self._records[-1].get("date") == date_str:
             return
         a_wr = active_wins  / max(active_trades, 1)

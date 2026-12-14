@@ -45,7 +45,11 @@ MAX_HOLD_BARS = 96   # 96×15m = 24h safety cap (active is intraday)
 # ── point-in-time market adapter ────────────────────────────────────────────────
 
 class PointInTimeMarket:
-    """Serves only bars at or before `now_ms` — no lookahead."""
+    """Serves only bars that have CLOSED by `now_ms` (the simulated time) — no lookahead.
+
+    Bar timestamps are open times, so a 1h bar opened at 10:00 is unknown until 11:00.
+    Replays set now_ms to the close of the bar being processed.
+    """
 
     def __init__(self, data: dict):
         self._data = data          # {(symbol, timeframe): full DataFrame}
@@ -55,7 +59,7 @@ class PointInTimeMarket:
         df = self._data.get((symbol, timeframe))
         if df is None:
             return None
-        sub = df[df["timestamp"] <= self.now_ms]
+        sub = df[df["timestamp"] + _TF_MS[timeframe] <= self.now_ms]
         return sub.tail(limit).reset_index(drop=True)
 
     def get_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 120):
@@ -186,8 +190,8 @@ def _replay(data: dict, symbols: list[str], mode: str,
             continue
         if end_ms is not None and now_ms > end_ms:
             break
-        adapter.now_ms = now_ms
-        clock.freeze(now_ms / 1000)
+        adapter.now_ms = now_ms + _TF_MS["15m"]   # decide at the close of bar i
+        clock.freeze(adapter.now_ms / 1000)
 
         # 1. Manage open positions — TradeManager simulates trailing/breakeven/partial-TP
         for sym in list(positions.keys()):

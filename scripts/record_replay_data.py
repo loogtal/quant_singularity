@@ -1,0 +1,105 @@
+"""Record a fixed dataset for point-in-time replays (data/pit_exchange.py).
+
+    python scripts/record_replay_data.py --days 30 --top 25
+    -> storage/replay/<end date>_<days>d.pkl
+
+Holds, for today's top-N USDT perps by volume plus the coins market intel and
+the engine's priority lists always read: closed OHLCV bars for every timeframe
+the engine uses (with warmup for its longest indicator), settled funding rates,
+and the daily Fear & Greed index. Survivorship: coins delisted before today are
+missing, and the universe is ranked by today's volume, not the past's.
+"""
+import argparse
+import json
+import pickle
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dotenv import load_dotenv
+load_dotenv()
+
+from config.settings import STORAGE_DIR
+from data.binance_client import BinanceClient
+from data.pit_exchange import TF_MS
+from meta.market_intelligence import _UNIVERSE
+from scripts.backtest_real_active import _fetch_paginated
+
+# Bars the engine reads before the first replayed bar (largest `limit` any
+# component asks for: passive 1d/4h=260, scanner 1d=220, 1w=40, 15m=120).
+WARMUP = {"15m": 150, "1h": 80, "4h": 270, "1d": 270, "1w": 45}
+ALWAYS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "BNB/USDT:USDT",
+          "XRP/USDT:USDT", "LINK/USDT:USDT"]
+
+
+def _ohlcv(ex, sym: str, tf: str, days: int, now_ms: int) -> list:
+    bars = WARMUP[tf] + days * TF_MS["1d"] // TF_MS[tf] + 1
+    df = _fetch_paginated(ex, sym, tf, bars)
+    return [[int(r.timestamp), r.open, r.high, r.low, r.close, r.volume]
+            for r in df.itertuples() if r.timestamp + TF_MS[tf] <= now_ms]   # closed only
+
+
+def _funding(ex, sym: str, since: int, now_ms: int) -> list:
+    rows: list = []
+    while since < now_ms:
+        batch = ex.fetch_funding_rate_history(sym, since=since, limit=1000)
+        if not batch:
+            break
+        rows += [[int(f["timestamp"]), float(f["fundingRate"])] for f in batch]
+        since = rows[-1][0] + 1
+        if len(batch) < 1000:
+            break
+    return rows
+
+
+def _fear_greed(since_s: int) -> list:
+    with urllib.request.urlopen("https://api.alternative.me/fng/?limit=0", timeout=15) as r:
+        data = json.loads(r.read())["data"]
+    return sorted([int(d["timestamp"]), int(d["value"])] for d in data if int(d["timestamp"]) >= since_s)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--top", type=int, default=25)
+    p.add_argument("--out", type=Path)
+    a = p.parse_args()
+
+    client = BinanceClient()
+    ex = client.get_exchange()
+    if ex is None:
+        sys.exit("no Binance connection")
+    now_ms = ex.milliseconds()
+    symbols = list(dict.fromkeys(client.list_usdt_futures()[:a.top] + _UNIVERSE + ALWAYS))
+    start_ms = now_ms - a.days * TF_MS["1d"]
+
+    ohlcv, funding = {}, {}
+    for n, sym in enumerate(symbols, 1):
+        print(f"[{n}/{len(symbols)}] {sym}")
+        for tf in WARMUP:
+            try:
+                ohlcv[(sym, tf)] = _ohlcv(ex, sym, tf, a.days, now_ms)
+            except Exception as e:
+                print(f"  {tf}: {e}")
+        try:
+            funding[sym] = _funding(ex, sym, start_ms - 3 * TF_MS["1d"], now_ms)
+        except Exception as e:
+            print(f"  funding: {e}")
+    fg = _fear_greed((start_ms - WARMUP["1d"] * TF_MS["1d"]) // 1000)
+
+    from datetime import datetime, timezone
+    end = datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+    out = a.out or STORAGE_DIR / "replay" / f"{end}_{a.days}d.pkl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
+        pickle.dump({"ohlcv": ohlcv, "funding": funding, "fear_greed": fg, "symbols": symbols,
+                     "start_ms": start_ms, "end_ms": now_ms}, f)
+    tmp.replace(out)
+    print(f"saved {out}  ({len(symbols)} symbols, {len(ohlcv)} series, {len(fg)} F&G days)")
+
+
+if __name__ == "__main__":
+    main()

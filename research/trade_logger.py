@@ -1,8 +1,8 @@
 # research/trade_logger.py
 
 import sqlite3
+from core import clock
 from pathlib import Path
-from datetime import datetime
 
 
 class TradeLogger:
@@ -67,7 +67,7 @@ class TradeLogger:
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            str(datetime.utcnow()),
+            str(clock.utcnow().replace(tzinfo=None)),
             trade.get("symbol"),
             trade.get("side"),
             trade.get("entry_price"),

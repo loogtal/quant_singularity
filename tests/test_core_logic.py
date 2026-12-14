@@ -938,6 +938,9 @@ _CLOCKED = (
     "execution/paper_broker.py", "meta/daily_profit_engine.py", "meta/compound_manager.py",
     "meta/profit_vault.py", "meta/adaptive_controller.py", "meta/market_state.py",
     "meta/market_intelligence.py", "meta/memory_store.py",
+    "data/market_data.py", "data/funding_data.py", "data/binance_client.py",
+    "research/coin_scanner.py", "research/equity_tracker.py", "research/performance_tracker.py",
+    "research/trade_logger.py", "models/lgbm_predictor.py", "models/drift_detector.py",
 )
 
 
@@ -984,6 +987,129 @@ def test_frozen_clock_drives_cooldowns_risk_day_and_fills():
     finally:
         clock.freeze(None)
     assert abs(clock.now() - time.time()) < 5, "unfreezing must return to the wall clock"
+
+
+def test_point_in_time_market_never_shows_an_unclosed_bar():
+    """Bar timestamps are OPEN times: a 1h bar opened at 10:00 is unknown until 11:00.
+    The old filter (open <= now) leaked up to 45 min of 1h and 6 days of 1w data."""
+    import pandas as pd
+    from scripts.backtest_real_active import _TF_MS, PointInTimeMarket
+
+    h, t0 = 3_600_000, 1_700_000_000_000 // 3_600_000 * 3_600_000
+    bars = lambda tf, n: pd.DataFrame({          # noqa: E731
+        "timestamp": [t0 + k * _TF_MS[tf] for k in range(n)],
+        "open": 1.0, "high": 1.0, "low": 1.0, "close": [float(k) for k in range(n)],
+        "volume": 1.0})
+    m = PointInTimeMarket({("X", "15m"): bars("15m", 40), ("X", "1h"): bars("1h", 10),
+                           ("X", "1w"): bars("1w", 3)})
+    for now in (t0 + 2 * h + 15 * 60_000, t0 + 3 * h, t0 + 8 * 24 * h):
+        m.now_ms = now
+        for tf in ("15m", "1h", "1w"):
+            try:
+                df = m.get_ohlcv_df("X", tf, limit=500)
+            except ValueError:
+                continue   # nothing closed yet is fine; seeing the future is not
+            assert (df["timestamp"] + _TF_MS[tf] <= now).all(), f"{tf} bar not closed at {now}"
+    m.now_ms = t0 + 2 * h + 15 * 60_000     # 10:15-style moment: the 02:00 1h bar is still open
+    assert m.get_ohlcv_df("X", "1h", limit=500)["close"].iloc[-1] == 1.0
+    assert m.get_price("X") == 8.0          # last CLOSED 15m bar is the 9th (02:00–02:15)
+
+
+def _pit_dataset(t0_ms: int, cut_ms: int) -> dict:
+    """Bars/funding/F&G for BTC and ETH. Everything at or after cut_ms is poisoned
+    (price 1e9, ETH's volume 1000x, funding 0.5, F&G 99) so a leak shows."""
+    from data.pit_exchange import TF_MS
+    ohlcv = {}
+    for sym, vol in (("BTC/USDT:USDT", 10.0), ("ETH/USDT:USDT", 1.0)):
+        for tf, n in (("15m", 400), ("1h", 100), ("4h", 25)):
+            rows = []
+            for k in range(n):
+                ts = t0_ms + k * TF_MS[tf]
+                late = ts + TF_MS[tf] > cut_ms
+                px = 1e9 if late else 100.0 + k * 0.01
+                rows.append([ts, px, px, px, px, vol * (1000 if late and sym.startswith("ETH") else 1)])
+            ohlcv[(sym, tf)] = rows
+    funding = {s: [[t0_ms + k * 8 * 3_600_000, 0.5 if t0_ms + k * 8 * 3_600_000 > cut_ms else 0.0001]
+                   for k in range(12)] for s in ("BTC/USDT:USDT", "ETH/USDT:USDT")}
+    fg = [[(t0_ms + k * 86_400_000) // 1000, 99 if t0_ms + k * 86_400_000 > cut_ms else 40]
+          for k in range(5)]
+    return {"ohlcv": ohlcv, "funding": funding, "fear_greed": fg}
+
+
+def test_pit_exchange_answers_only_what_was_known():
+    import ccxt
+    import config.settings as cs
+    from core import clock
+    from data.pit_exchange import PitExchange, install
+
+    t0 = 1_700_006_400_000                      # 2023-11-15 00:00 UTC
+    cut = t0 + 50 * 3_600_000                   # "now" = 50 h in
+    ex = PitExchange(_pit_dataset(t0, cut))
+    try:
+        clock.freeze(cut / 1000)
+        for tf in ("15m", "1h", "4h"):
+            bars = ex.fetch_ohlcv("BTC/USDT:USDT", tf, limit=1000)
+            assert bars and all(b[4] < 1e9 for b in bars), f"{tf}: an unclosed/future bar leaked"
+            assert ex.fetch_ohlcv("BTC/USDT:USDT", tf, since=t0, limit=1000) == bars
+        assert ex.fetch_ticker("BTC/USDT:USDT")["last"] < 1e9
+        assert ex.fetch_funding_rate("BTC/USDT:USDT")["fundingRate"] == 0.0001
+        assert ex.fear_greed() == 40
+        t = ex.fetch_tickers()
+        assert t["BTC/USDT:USDT"]["quoteVolume"] > t["ETH/USDT:USDT"]["quoteVolume"], "ETH's future volume leaked"
+        for call in (ex.fetch_order_book, ex.fetch_open_interest, ex.fetch_balance, ex.create_order):
+            try:
+                call("BTC/USDT:USDT")
+                raise AssertionError(f"{call.__name__} must have no history in replay")
+            except ccxt.NotSupported:
+                pass
+        clock.freeze(t0 / 1000 - 1)             # before any data: nothing known yet
+        assert ex.fetch_ohlcv("BTC/USDT:USDT", "1h") == [] and ex.fear_greed() is None
+
+        saved = cs.LIVE_MODE
+        cs.LIVE_MODE = True
+        try:
+            install(ex)
+            raise AssertionError("install must refuse in live mode")
+        except RuntimeError:
+            pass
+        finally:
+            cs.LIVE_MODE = saved
+    finally:
+        clock.freeze(None)
+
+
+def test_engine_data_layer_sees_only_the_past_through_the_pit_exchange():
+    """MarketData, FundingData, the scanner universe and market intel all reach
+    Binance via BinanceClient — install the replay exchange once and none can leak."""
+    from core import clock
+    from data.binance_client import BinanceClient
+    from data.funding_data import FundingData
+    from data.market_data import MarketData
+    from data.pit_exchange import PitExchange, install
+    from meta.market_intelligence import MarketIntelligence
+
+    t0 = 1_700_006_400_000
+    cut = t0 + 50 * 3_600_000
+    ex = PitExchange(_pit_dataset(t0, cut))
+    saved = BinanceClient._exchange
+    try:
+        clock.freeze(cut / 1000)
+        install(ex)
+        md = MarketData()
+        assert md.get_price("BTC/USDT:USDT") < 1e9
+        assert md.get_ohlcv_df("ETH/USDT:USDT", "4h", limit=60)["close"].max() < 1e9
+        assert FundingData().get_funding("ETH/USDT:USDT")["funding_rate"] == 0.0001
+        assert BinanceClient().list_usdt_futures()[0] == "BTC/USDT:USDT", "ranked on future volume"
+        intel = MarketIntelligence()
+        intel._fetch_real_fear_greed = ex.fear_greed
+        ctx = intel.full_context()
+        assert ctx["fear_greed"] == 40 and ctx["fear_greed_source"] == "live"
+        assert ctx["aggregate_funding"] < 0.5
+    finally:
+        BinanceClient._exchange = saved
+        BinanceClient._ticker_cache.clear()
+        FundingData._cache.clear()
+        clock.freeze(None)
 
 
 # ── runner ───────────────────────────────────────────────────────────────────

@@ -14,6 +14,7 @@ General scan  (scan_market — backward compat for single-strategy use).
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from core import clock
 from typing import Any
 
 import numpy as np
@@ -428,26 +429,24 @@ class CoinScanner:
 
     def scan_for_passive(self, top_n: int = 5) -> list[dict[str, Any]]:
         """Return top-N symbols suited for the passive (trend) strategy (cached 5 min)."""
-        import time
-        if self._cache_passive and (time.time() - self._ts_passive) < _PASSIVE_CACHE_TTL:
+        if self._cache_passive and (clock.now() - self._ts_passive) < _PASSIVE_CACHE_TTL:
             return self._cache_passive[:top_n]
         symbols = self._get_universe()
         results = self._parallel_score(symbols, self._score_passive, min_score=0.40)
         results.sort(key=lambda x: x["score"], reverse=True)
         self._cache_passive = results
-        self._ts_passive = time.time()
+        self._ts_passive = clock.now()
         return results[:top_n]
 
     def scan_for_active(self, top_n: int = 5) -> list[dict[str, Any]]:
         """Return top-N symbols suited for the active (intraday) strategy (cached 2 min)."""
-        import time
-        if self._cache_active and (time.time() - self._ts_active) < _ACTIVE_CACHE_TTL:
+        if self._cache_active and (clock.now() - self._ts_active) < _ACTIVE_CACHE_TTL:
             return self._cache_active[:top_n]
         symbols = self._get_universe()
         results = self._parallel_score(symbols, self._score_active, min_score=0.40)
         results.sort(key=lambda x: x["score"], reverse=True)
         self._cache_active = results
-        self._ts_active = time.time()
+        self._ts_active = clock.now()
         return results[:top_n]
 
     def scan_market(self) -> list[dict[str, Any]]:
@@ -472,10 +471,9 @@ class CoinScanner:
 
         Result is cached for 15 minutes.
         """
-        import time as _time
         _ANOMALY_TTL = 900   # 15 min
 
-        if self._cache_anomaly and (_time.time() - self._ts_anomaly) < _ANOMALY_TTL:
+        if self._cache_anomaly and (clock.now() - self._ts_anomaly) < _ANOMALY_TTL:
             return self._cache_anomaly[:top_n]
 
         symbols  = self._get_universe()[:50]
@@ -532,5 +530,5 @@ class CoinScanner:
 
         anomalies.sort(key=lambda x: x["volume_ratio"], reverse=True)
         self._cache_anomaly = anomalies
-        self._ts_anomaly    = _time.time()
+        self._ts_anomaly    = clock.now()
         return anomalies[:top_n]

@@ -9,9 +9,10 @@ Data stored in storage/equity_curve.json
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 
 from config.settings import STORAGE_DIR
 
@@ -58,7 +59,7 @@ class EquityTracker:
             _EQUITY_FILE.write_text(json.dumps({
                 "hourly": self._hourly[-_MAX_HOURLY:],
                 "daily":  self._daily[-_MAX_DAILY:],
-                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "saved_at": clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -70,7 +71,7 @@ class EquityTracker:
         regime: str = "",
         fear_greed: float = 50,
     ) -> None:
-        now     = datetime.now(timezone.utc)
+        now     = clock.utcnow()
         total   = round(passive_equity + active_equity, 2)
         snap    = {
             "ts":      now.isoformat(),

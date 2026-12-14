@@ -1,4 +1,4 @@
-import time
+from core import clock
 
 import numpy as np
 
@@ -33,7 +33,7 @@ class MarketData:
 
     def get_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 120):
         key = self._cache_key(symbol, timeframe, limit)
-        now = time.time()
+        now = clock.now()
         cached = self._cache.get(key)
         if cached and (now - cached[0]) < self._ttl(timeframe):
             return cached[1]
