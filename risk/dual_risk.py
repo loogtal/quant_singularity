@@ -1,7 +1,7 @@
 """Risk manager for the dual strategy engine."""
 
 from collections import deque
-from datetime import datetime, timezone
+from core import clock
 from typing import Optional
 
 from config.dual_settings import (
@@ -46,7 +46,7 @@ def latch_halt(reason: str) -> bool:
     """Write the halt file. True only if this call created it (alert once)."""
     if HALT_FILE.exists():
         return False
-    HALT_FILE.write_text(f"{datetime.now(timezone.utc).isoformat()} {reason}\n")
+    HALT_FILE.write_text(f"{clock.utcnow().isoformat()} {reason}\n")
     return True
 
 
@@ -126,7 +126,7 @@ class DualRiskManager:
         self._min_ever_equity: float = float("inf")
 
     def _current_date(self):
-        return datetime.now(timezone.utc).date()
+        return clock.utcnow().date()
 
     def refresh_daily(self):
         current_date = self._current_date()

@@ -22,7 +22,7 @@ Actions returned:
   {"action": "close", "reason": str}
 """
 
-import time
+from core import clock
 import numpy as np
 
 from data.market_data import MarketData
@@ -106,7 +106,7 @@ class TradeManager:
             "confidence":  position.get("confidence", 0.0),
             "regime":      position.get("regime", ""),
             "strategy":    position.get("strategy", ""),
-            "closed_at":   time.time(),
+            "closed_at":   clock.now(),
         })
         # Keep only the last 500 trades
         if len(self._closed_trades) > 500:
@@ -114,7 +114,7 @@ class TradeManager:
 
     def get_recent_trades(self, hours: float = 24.0) -> list[dict]:
         """Return trades closed within the last `hours` hours."""
-        cutoff = time.time() - hours * 3600
+        cutoff = clock.now() - hours * 3600
         return [t for t in self._closed_trades if t.get("closed_at", 0) >= cutoff]
 
     def tick(self, position: dict) -> dict:

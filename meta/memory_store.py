@@ -1,7 +1,7 @@
 """Lightweight memory — symbol edge and recent outcomes."""
 
 import json
-import time
+from core import clock
 
 from config.settings import STORAGE_DIR
 
@@ -35,7 +35,7 @@ class MemoryStore:
             sym["wins"] += 1
 
         self._data.setdefault("events", []).append(
-            {"ts": time.time(), "symbol": symbol, "side": side, "pnl": round(pnl, 2)}
+            {"ts": clock.now(), "symbol": symbol, "side": side, "pnl": round(pnl, 2)}
         )
         self._data["events"] = self._data["events"][-MAX_ENTRIES:]
         self._save()

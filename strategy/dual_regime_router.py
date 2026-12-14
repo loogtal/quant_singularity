@@ -19,7 +19,7 @@ Active modes  : "momentum" | "mean_reversion" | "funding_arb" | "vwap_reversal" 
                 "breakout" | "skip"
 """
 
-from datetime import datetime, timezone
+from core import clock
 
 from config.constants import REGIME_BEAR, REGIME_BULL, REGIME_SIDEWAYS, REGIME_VOLATILE
 
@@ -48,7 +48,7 @@ class DualRegimeRouter:
         in sideways markets when session bias forced momentum. Replaced with
         breakout (compression setups occur at major session opens).
         """
-        hour = datetime.now(timezone.utc).hour
+        hour = clock.utcnow().hour
         if 0 <= hour < 7:    # Asian: choppy, mean reversion works well
             return "mean_reversion"
         if 8 <= hour < 12:   # London open: range breakouts, not trend momentum
@@ -84,7 +84,7 @@ class DualRegimeRouter:
         """
         regime = market_state.get("regime", REGIME_SIDEWAYS)
         vol    = float(market_state.get("volatility", 0.5))
-        hour   = datetime.now(timezone.utc).hour
+        hour   = clock.utcnow().hour
 
         # ── Volatile regime or high-vol ───────────────────────────────────────
         if regime == REGIME_VOLATILE or vol > HIGH_VOL:

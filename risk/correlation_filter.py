@@ -12,7 +12,7 @@ Usage:
         continue
 """
 
-import time
+from core import clock
 
 import numpy as np
 
@@ -71,7 +71,7 @@ class CorrelationFilter:
             return _KNOWN_CORR[key]
 
         # Cache hit
-        now = time.time()
+        now = clock.now()
         if key in self._cache:
             ts, corr = self._cache[key]
             if now - ts < CACHE_TTL:

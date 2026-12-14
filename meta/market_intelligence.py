@@ -20,8 +20,8 @@ Used by DualRegimeRouter and DualEngine to gate position sizing:
 """
 
 import datetime
+from core import clock
 import json
-import time
 import urllib.request
 from typing import Optional
 
@@ -73,7 +73,7 @@ class MarketIntelligence:
             return None
 
     def full_context(self) -> dict:
-        now = time.time()
+        now = clock.now()
         if self._cache and (now - self._cache_ts) < _CACHE_TTL:
             return self._cache
 
@@ -249,7 +249,7 @@ class MarketIntelligence:
         try:
             last_halving = datetime.date(2024, 4, 20)
             next_halving = datetime.date(2028, 4, 20)
-            today        = datetime.date.today()
+            today        = datetime.date.fromtimestamp(clock.now())
 
             cycle_len            = (next_halving - last_halving).days
             days_since_halving   = max(0, (today - last_halving).days)

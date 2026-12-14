@@ -1,5 +1,5 @@
 import random
-import time
+from core import clock
 
 from config.settings import _env_float
 from data.market_data import MarketData
@@ -66,7 +66,7 @@ class PaperBroker:
 
             "status": "FILLED",
 
-            "timestamp": time.time(),
+            "timestamp": clock.now(),
 
             "sl_order_id": None,
         }

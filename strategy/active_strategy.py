@@ -14,7 +14,8 @@ Additional quality gates:
   Ichimoku cloud    — price vs Kumo used as macro trend filter across all modes
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from core import clock
 
 import numpy as np
 
@@ -246,7 +247,7 @@ _SESSION_QUALITY_MAP = {
 
 def _session_quality() -> float:
     """Returns 0-1 quality score for current UTC hour."""
-    hour = datetime.now(timezone.utc).hour
+    hour = clock.utcnow().hour
     return _SESSION_QUALITY_MAP.get(hour, 0.60)
 
 
@@ -295,7 +296,7 @@ class ActiveStrategy:
 
     def record_daily_pnl(self, pnl: float) -> None:
         """Call after each closed active trade."""
-        today = datetime.now(timezone.utc).date()
+        today = clock.utcnow().date()
         if today != self._daily_date:
             self._daily_pnl  = 0.0
             self._daily_date = today
@@ -309,7 +310,7 @@ class ActiveStrategy:
 
     def _daily_gate_ok(self) -> bool:
         """False when daily profit target already hit or loss limit breached."""
-        today = datetime.now(timezone.utc).date()
+        today = clock.utcnow().date()
         if today != self._daily_date:
             return True
         target    = self._daily_capital * ACTIVE_DAILY_TARGET_PCT
@@ -323,11 +324,11 @@ class ActiveStrategy:
     # ── trading window ─────────────────────────────────────────────────────────
 
     def is_within_trading_hours(self) -> bool:
-        now = datetime.now(timezone.utc) + timedelta(hours=7)
+        now = clock.utcnow() + timedelta(hours=7)
         return self.start_hour <= now.hour < self.end_hour
 
     def trading_window_has_closed(self) -> bool:
-        now = datetime.now(timezone.utc) + timedelta(hours=7)
+        now = clock.utcnow() + timedelta(hours=7)
         return now.hour >= self.end_hour or now.hour < self.start_hour
 
     # ── signal builder ─────────────────────────────────────────────────────────

@@ -8,8 +8,8 @@ via a point-in-time market adapter — so it validates the logic that really tra
 How it stays honest:
   - PointInTimeMarket only ever returns bars with timestamp <= the simulated "now",
     so the strategy cannot see the future (no lookahead).
-  - The wall-clock session gate (_session_quality) is patched to read the simulated
-    bar's UTC hour instead of the real clock.
+  - core.clock is frozen at each bar's time, so every time-based gate (session
+    quality, trading hours, daily P&L day) reads the simulated time, not the wall clock.
   - Funding is stubbed neutral (0.0) so funding_arb stays out of the way.
   - Realistic costs (taker fee + slippage + funding) reuse backtest_dual's model.
 
@@ -30,6 +30,7 @@ load_dotenv()
 import numpy as np
 
 import strategy.active_strategy as AS
+from core import clock
 from data.market_data import MarketData
 from config.dual_settings import (
     ACTIVE_CAPITAL, ACTIVE_MAX_POSITION_SIZE, ACTIVE_MAX_POSITIONS,
@@ -85,15 +86,6 @@ class _StubFunding:
         return {"funding_rate": 0.0, "symbol": symbol}
 
 
-# ── simulated clock for the session-quality gate ────────────────────────────────
-
-_SIM = {"utc_hour": 12}   # London/NY overlap default (neutral)
-
-
-def _patched_session_quality() -> float:
-    return AS._SESSION_QUALITY_MAP.get(_SIM["utc_hour"], 0.60)
-
-
 # ── backtest ────────────────────────────────────────────────────────────────────
 
 _TF_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000,
@@ -141,7 +133,15 @@ def fetch_data(symbols: list[str], months: float = 3.0) -> dict:
     return data
 
 
-def replay(data: dict, symbols: list[str], mode: str,
+def replay(*args, **kwargs) -> dict:
+    """_replay with the clock always handed back to the wall clock afterwards."""
+    try:
+        return _replay(*args, **kwargs)
+    finally:
+        clock.freeze(None)
+
+
+def _replay(data: dict, symbols: list[str], mode: str,
            start_ms: int | None = None, end_ms: int | None = None,
            warmup: int = 80, min_conf: float = 0.0, use_tm: bool = True,
            cooldown: int = 0, params: dict | None = None) -> dict:
@@ -156,7 +156,6 @@ def replay(data: dict, symbols: list[str], mode: str,
     ts_axis = base["timestamp"].values
 
     adapter = PointInTimeMarket(data)
-    AS._session_quality = _patched_session_quality      # patch wall-clock gate
     strat = AS.ActiveStrategy()
     if params:                                          # a strategy version under test
         strat.update_params(params)
@@ -188,7 +187,7 @@ def replay(data: dict, symbols: list[str], mode: str,
         if end_ms is not None and now_ms > end_ms:
             break
         adapter.now_ms = now_ms
-        _SIM["utc_hour"] = (now_ms // 3_600_000) % 24
+        clock.freeze(now_ms / 1000)
 
         # 1. Manage open positions — TradeManager simulates trailing/breakeven/partial-TP
         for sym in list(positions.keys()):

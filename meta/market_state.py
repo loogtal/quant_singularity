@@ -2,7 +2,7 @@
 Market regime detection from real BTC futures data.
 """
 
-import time
+from core import clock
 
 import numpy as np
 
@@ -18,7 +18,7 @@ class MarketState:
         self.market = MarketData()
         self.regime_classifier = RegimeClassifier()
         self.current_state = {
-            "timestamp": time.time(),
+            "timestamp": clock.now(),
             "regime": "sideways",
             "volatility": 0.5,
             "risk_on": True,
@@ -79,14 +79,14 @@ class MarketState:
             risk_on = self.regime_classifier.risk_on(regime, volatility)
 
             self.current_state = {
-                "timestamp": time.time(),
+                "timestamp": clock.now(),
                 "regime": regime,
                 "volatility": volatility,
                 "risk_on": risk_on,
                 "btc_change_24h": round(float(change_24h), 4),
             }
         except Exception as e:
-            now = time.time()
+            now = clock.now()
             if now - self._last_fallback_log > 60:   # log at most once per minute
                 print(f"[MarketState] fallback: {e}")
                 self._last_fallback_log = now

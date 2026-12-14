@@ -27,8 +27,8 @@ Why this works:
 """
 
 from __future__ import annotations
+from core import clock
 
-import time
 
 from data.funding_data import FundingData
 
@@ -96,7 +96,7 @@ class FundingArbStrategy:
         Returns top_n by |rate| descending.
         Cached for 30 min to avoid hammering the API.
         """
-        now = time.time()
+        now = clock.now()
         if self._universe_cache and (now - self._universe_ts) < _SCAN_CACHE_TTL:
             return self._universe_cache[:top_n]
 

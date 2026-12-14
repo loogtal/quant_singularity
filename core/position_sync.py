@@ -13,8 +13,8 @@ what Binance actually holds, and the engine latches a halt on any mismatch.
 """
 
 from __future__ import annotations
+from core import clock
 
-import time
 from pathlib import Path
 from core.logger import get_logger
 
@@ -117,7 +117,7 @@ def sync_positions_from_state(
             # Restore into portfolio's position list
             pos_copy = dict(pos)
             pos_copy.setdefault("strategy",       label)
-            pos_copy.setdefault("opened_at",      time.time())
+            pos_copy.setdefault("opened_at",      clock.now())
             pos_copy.setdefault("trailing_active", False)
             pos_copy.setdefault("leverage",        1)
             pos_copy.setdefault("signal_mode",     "")

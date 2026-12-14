@@ -929,6 +929,63 @@ def test_watchdog_flattens_and_halts_only_after_repeated_breach():
             dr.HALT_FILE = saved
 
 
+# ── clock seam (BLUEPRINT T1) ────────────────────────────────────────────────
+
+_CLOCKED = (
+    "core/dual_engine.py", "core/cross_engine_bridge.py", "core/trade_manager.py",
+    "core/position_sync.py", "strategy/active_strategy.py", "strategy/dual_regime_router.py",
+    "strategy/funding_arb.py", "risk/correlation_filter.py", "risk/dual_risk.py",
+    "execution/paper_broker.py", "meta/daily_profit_engine.py", "meta/compound_manager.py",
+    "meta/profit_vault.py", "meta/adaptive_controller.py", "meta/market_state.py",
+    "meta/market_intelligence.py", "meta/memory_store.py",
+)
+
+
+def test_trading_decisions_read_time_only_through_the_clock():
+    """A replay can only drive the engine if no decision path reads the wall clock."""
+    import re
+    root = Path(__file__).resolve().parent.parent
+    wall = re.compile(r"time\.time\(\)|datetime\.(utc)?now\(|date\.today\(\)")
+    for rel in _CLOCKED:
+        hits = [ln.strip() for ln in (root / rel).read_text().splitlines() if wall.search(ln)]
+        assert not hits, f"{rel} reads the wall clock: {hits}"
+
+
+def test_frozen_clock_drives_cooldowns_risk_day_and_fills():
+    import time
+    from core import clock
+    from core.dual_engine import DualEngine
+    from execution.paper_broker import PaperBroker
+    from risk.dual_risk import DualRiskManager
+
+    class _Feed:
+        def get_price(self, symbol):
+            return 100.0
+
+    t0 = 1_700_000_000.0  # 2023-11-14 22:13:20 UTC, far from the wall clock
+    try:
+        clock.freeze(t0)
+        eng = DualEngine.__new__(DualEngine)
+        eng._cooldowns = {}
+        eng._record_cooldown("BTC/USDT", "active")
+        assert PaperBroker(price_feed=_Feed()).execute_order("BTC/USDT", "LONG", 1)["timestamp"] == t0
+        rm = DualRiskManager()
+        rm.daily_loss_active = 50.0
+
+        clock.freeze(t0 + 1799)
+        assert eng._in_cooldown("BTC/USDT", "active")
+        rm.refresh_daily()
+        assert rm.daily_loss_active == 50.0, "same UTC day: the loss budget carries"
+
+        clock.freeze(t0 + 7200)  # 00:13 UTC the next day
+        assert not eng._in_cooldown("BTC/USDT", "active")
+        rm.refresh_daily()
+        assert rm.daily_loss_active == 0.0 and str(rm.daily_loss_date) == "2023-11-15"
+    finally:
+        clock.freeze(None)
+    assert abs(clock.now() - time.time()) < 5, "unfreezing must return to the wall clock"
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

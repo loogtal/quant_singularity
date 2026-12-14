@@ -23,10 +23,9 @@ Real fund rebalancing is handled separately by DualCapitalAllocator.
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-import time
-from datetime import datetime, timezone
 
 from config.settings import STORAGE_DIR
 
@@ -89,7 +88,7 @@ class CompoundManager:
                 # trigger a second compound for a day already compounded.
                 "today_ordinal":   self._today_ordinal,
                 "compound_log":    self._compound_log[-90:],
-                "saved_at":        datetime.now(timezone.utc).isoformat(),
+                "saved_at":        clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -104,8 +103,7 @@ class CompoundManager:
 
         Returns the amount compounded (0.0 if nothing happened).
         """
-        from datetime import datetime, timezone
-        today = datetime.now(timezone.utc).toordinal()
+        today = clock.utcnow().toordinal()
         if today == self._today_ordinal:
             return 0.0
 
@@ -130,7 +128,7 @@ class CompoundManager:
         self._daily_compounded_today = compound_amount
 
         self._compound_log.append({
-            "ts":     datetime.now(timezone.utc).isoformat(),
+            "ts":     clock.utcnow().isoformat(),
             "type":   "daily_active",
             "amount": compound_amount,
             "pnl":    round(pnl, 2),
@@ -151,7 +149,7 @@ class CompoundManager:
         Reviews growth and logs a compound snapshot.
         Returns a dict with compound metrics or empty dict if not time yet.
         """
-        now = time.time()
+        now = clock.now()
         if now - self._last_weekly_ts < WEEKLY_CHECK_INTERVAL:
             return {}
 
@@ -171,7 +169,7 @@ class CompoundManager:
                 self._passive.initial_cash + passive_compound, 2
             )
             self._compound_log.append({
-                "ts":     datetime.now(timezone.utc).isoformat(),
+                "ts":     clock.utcnow().isoformat(),
                 "type":   "weekly_passive",
                 "amount": passive_compound,
                 "equity": round(total_equity, 2),
@@ -202,9 +200,9 @@ class CompoundManager:
         # Assume records span from first compound log entry
         if self._compound_log:
             try:
-                from datetime import datetime, timezone
+                from datetime import datetime
                 first_ts = datetime.fromisoformat(self._compound_log[0]["ts"])
-                days     = (datetime.now(timezone.utc) - first_ts).total_seconds() / 86400
+                days     = (clock.utcnow() - first_ts).total_seconds() / 86400
                 if days >= 7:
                     return round((ratio ** (365 / days) - 1), 4)
             except Exception:

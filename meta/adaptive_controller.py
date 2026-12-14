@@ -30,11 +30,10 @@ FUNDING ARB PRIORITY
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-import time
 from collections import deque
-from datetime import datetime, timezone
 
 from config.settings import STORAGE_DIR, MIN_CONFIDENCE
 
@@ -84,7 +83,7 @@ class AdaptiveController:
                 "last_scale_ts":      self._last_scale_ts,
                 "dynamic_confidence": round(self._dynamic_confidence, 4),
                 "recent_trades":      list(self._recent_trades)[-_WINDOW:],
-                "saved_at":           datetime.now(timezone.utc).isoformat(),
+                "saved_at":           clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -98,7 +97,7 @@ class AdaptiveController:
             "won":    pnl >= 0,
             "mode":   mode,
             "regime": regime,
-            "ts":     time.time(),
+            "ts":     clock.now(),
         })
         self._update_confidence()
         self._maybe_scale_capital()
@@ -113,7 +112,7 @@ class AdaptiveController:
         Returns True at 20:00 UTC if daily target not yet met and we're not in loss.
         Allows one extra aggressive scan with lower confidence.
         """
-        now = datetime.now(timezone.utc)
+        now = clock.utcnow()
         today = now.toordinal()
         if now.hour != 20:
             return False
@@ -163,7 +162,7 @@ class AdaptiveController:
             self._dynamic_confidence = round(new_conf, 4)
 
     def _maybe_scale_capital(self) -> None:
-        now = time.time()
+        now = clock.now()
         if now - self._last_scale_ts < _SCALE_COOLDOWN:
             return
         if len(self._recent_trades) < _WINDOW:

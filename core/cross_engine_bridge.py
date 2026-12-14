@@ -27,11 +27,10 @@ All state is persisted so insights survive restarts.
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-import time
 from collections import defaultdict
-from datetime import datetime, timezone
 from typing import Optional
 
 from config.settings import STORAGE_DIR
@@ -76,12 +75,12 @@ class CrossEngineBridge:
     def _save(self) -> None:
         try:
             # Prune expired entries before saving
-            now = time.time()
+            now = clock.now()
             active_avoid = {k: v for k, v in self._avoid.items() if v > now}
             _BRIDGE_FILE.write_text(json.dumps({
                 "avoid":    active_avoid,
                 "perf_log": self._perf_log[-90:],
-                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "saved_at": clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -94,19 +93,19 @@ class CrossEngineBridge:
         source = "active" or "passive"
         """
         duration = AVOID_DURATION_ACTIVE if source == "active" else AVOID_DURATION_PASSIVE
-        self._avoid[symbol] = time.time() + duration
+        self._avoid[symbol] = clock.now() + duration
         self._save()
 
     def is_avoided(self, symbol: str) -> bool:
         expiry = self._avoid.get(symbol, 0.0)
-        if time.time() < expiry:
+        if clock.now() < expiry:
             return True
         if symbol in self._avoid:
             del self._avoid[symbol]
         return False
 
     def avoided_symbols(self) -> list[str]:
-        now = time.time()
+        now = clock.now()
         return [s for s, exp in self._avoid.items() if exp > now]
 
     # ── hot coins registry ─────────────────────────────────────────────────────
@@ -121,7 +120,7 @@ class CrossEngineBridge:
             c["symbol"] for c in coins
             if c.get("score", 0) >= 0.60
         ]
-        self._hot_ts = time.time()
+        self._hot_ts = clock.now()
 
         # Track active sides from RSI (>60 = bullish momentum, <40 = bearish)
         for c in coins:
@@ -145,7 +144,7 @@ class CrossEngineBridge:
 
     def hot_coins_for_passive(self) -> list[str]:
         """Coins with strong active momentum that passive should check first."""
-        if time.time() - self._hot_ts > HOT_COINS_TTL:
+        if clock.now() - self._hot_ts > HOT_COINS_TTL:
             return []
         return list(self._hot_passive)
 
@@ -182,11 +181,11 @@ class CrossEngineBridge:
 
     def record_pnl(self, engine: str, pnl: float) -> None:
         """Record PnL for passive or active engine. Call on each trade close."""
-        today = datetime.now(timezone.utc).toordinal()
+        today = clock.utcnow().toordinal()
         if today != self._daily_ordinal:
             if self._daily_ordinal > 0:
                 self._perf_log.append({
-                    "date":    datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "date":    clock.utcnow().strftime("%Y-%m-%d"),
                     "passive": round(self._daily_pnl["passive"], 4),
                     "active":  round(self._daily_pnl["active"],  4),
                     "winner":  "passive" if self._daily_pnl["passive"] > self._daily_pnl["active"] else "active",

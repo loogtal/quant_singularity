@@ -1,9 +1,9 @@
 """Dual strategy engine — passive (long-term wealth builder) + active (daily profit machine)."""
 
 import json
+from core import clock
 import os
 import time
-from datetime import datetime, timezone
 from typing import Optional
 
 from collections import deque
@@ -151,7 +151,7 @@ class DualEngine:
         self._regime_streak:    int = 0
         self._active_idle_cycles: int = 0
         self.cycle = 0
-        self.last_report_at = time.time()
+        self.last_report_at = clock.now()
 
         # ── Phase A/B/C enhancements ───────────────────────────────────────────
         # C1: Minimum trade spacing — prevent 3 positions opening in rapid succession
@@ -268,7 +268,7 @@ class DualEngine:
                 from config.settings import STORAGE_DIR as _SD
                 _db = _SD / "trades.db"
                 if _db.exists():
-                    _today = _dt.date.today().isoformat()
+                    _today = _dt.date.fromtimestamp(clock.now()).isoformat()
                     _con = _sql.connect(str(_db))
                     _row = _con.execute(
                         "SELECT COALESCE(SUM(ABS(pnl)),0) FROM trades "
@@ -301,7 +301,7 @@ class DualEngine:
         Asian session (00:00-06:59 UTC): lower liquidity → cap at 1 position.
         London/NY overlap (07:00-23:59 UTC): normal cap of 3.
         """
-        hour = datetime.now(timezone.utc).hour
+        hour = clock.utcnow().hour
         return 1 if 0 <= hour <= 6 else 3
 
     # ── A3: Correlation guard (same-direction count across both portfolios) ────
@@ -358,16 +358,16 @@ class DualEngine:
     def _print_cycle_status(self) -> None:
         if not self._should_print_cycle():
             return
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        ts = clock.utcnow().strftime("%Y-%m-%d %H:%M UTC")
         print(f"\n[DualEngine] cycle={self.cycle} ts={ts}")
 
     def _record_cooldown(self, symbol: str, strategy: str) -> None:
         """Block re-entry on same symbol after a stop-loss. Active: 30 min, Passive: 4 h."""
         duration = 1800 if strategy == "active" else 14400
-        self._cooldowns[f"{strategy}:{symbol}"] = time.time() + duration
+        self._cooldowns[f"{strategy}:{symbol}"] = clock.now() + duration
 
     def _in_cooldown(self, symbol: str, strategy: str) -> bool:
-        return time.time() < self._cooldowns.get(f"{strategy}:{symbol}", 0.0)
+        return clock.now() < self._cooldowns.get(f"{strategy}:{symbol}", 0.0)
 
     def _handle_regime_shift(self, old_regime: str, new_regime: str) -> None:
         """On shift to volatile/bear: breakeven-lock all open passive positions."""
@@ -396,7 +396,7 @@ class DualEngine:
 
     def _record_conflict(self, symbol: str, reason: str) -> None:
         self.conflict_log.insert(0, {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": clock.utcnow().isoformat(),
             "symbol": symbol,
             "reason": reason,
         })
@@ -414,7 +414,7 @@ class DualEngine:
             "take_profit":    signal.get("take_profit"),
             "strategy":       strategy,
             "regime":         signal.get("regime") or "unknown",
-            "opened_at":      time.time(),
+            "opened_at":      clock.now(),
             "min_hold_hours": signal.get("min_hold_hours", 0),
             "max_hold_hours": signal.get("max_hold_hours", 0),
             "current_price":  fill["price"],
@@ -535,10 +535,10 @@ class DualEngine:
                 # 3 consecutive losses → pause active for 1h, alert user
                 if self._consec_losses >= 3:
                     pause_secs = 3600
-                    self._active_paused_until = time.time() + pause_secs
+                    self._active_paused_until = clock.now() + pause_secs
                     self._consec_losses = 0
                     # C2: After circuit breaker fires, require higher confidence for 2h
-                    self._elevated_confidence_until = time.time() + 7200
+                    self._elevated_confidence_until = clock.now() + 7200
                     self.log.warning(
                         f"[CircuitBreaker] 3 consecutive active losses — "
                         f"pausing active trading for {pause_secs // 60} min, "
@@ -700,7 +700,7 @@ class DualEngine:
         symbol = signal.get("symbol", "-")
         self._record_conflict(symbol, decision["reason"])
         # Rate-limit: log each symbol at most once every 10 minutes
-        now = time.time()
+        now = clock.now()
         if now - self._conflict_logged.get(symbol, 0) >= 600:
             self.log.info(f"CONFLICT BLOCK | {decision['reason']}")
             self._conflict_logged[symbol] = now
@@ -925,7 +925,7 @@ class DualEngine:
                     return False, ""
                 return True, "TAKE_PROFIT"
 
-        age_hours = (time.time() - position["opened_at"]) / 3600
+        age_hours = (clock.now() - position["opened_at"]) / 3600
         max_hold  = position.get("max_hold_hours", 0)
         if max_hold > 0 and age_hours >= max_hold:
             return True, "MAX_HOLD"
@@ -948,7 +948,7 @@ class DualEngine:
 
                 # Stale passive: open > 5 days and price moved < 1% from entry
                 if position.get("strategy") == "passive":
-                    age_hours = (time.time() - position["opened_at"]) / 3600
+                    age_hours = (clock.now() - position["opened_at"]) / 3600
                     if age_hours >= 120:
                         move_pct = abs(
                             position.get("current_price", position["entry_price"])
@@ -1163,15 +1163,15 @@ class DualEngine:
             return
 
         # AI Brain pause gate
-        if time.time() < self._active_paused_until:
+        if clock.now() < self._active_paused_until:
             return
 
         # C1: Minimum trade spacing — wait at least 2 min after last active open
-        if time.time() - self._last_active_open_ts < 120:
+        if clock.now() - self._last_active_open_ts < 120:
             return
 
         # C3: Daily PnL gates
-        _today = datetime.now(timezone.utc).date()
+        _today = clock.utcnow().date()
         if self._protect_mode_date != _today:
             # New day: reset daily flags AND active strategy's pnl counter
             self._active_daily_paused_today = False
@@ -1262,7 +1262,7 @@ class DualEngine:
                 continue
 
             # C2: Elevated confidence gate after circuit-breaker pause
-            if time.time() < self._elevated_confidence_until:
+            if clock.now() < self._elevated_confidence_until:
                 if signal.get("confidence", 0) < 0.72:
                     continue   # require higher bar while in recovery window
 
@@ -1459,7 +1459,7 @@ class DualEngine:
             # Check once per 10 min (cached), pause trading if high-impact event.
             # Log the warning only ONCE per news update, not every cycle.
             try:
-                now_ns = time.time()
+                now_ns = clock.now()
                 if now_ns - self._news_check_ts > 600:
                     prev_pause = (self._last_news or {}).get("should_pause", False)
                     self._last_news     = self.news_feed.get_news_signal()
@@ -1578,7 +1578,7 @@ class DualEngine:
             opened = self._open_position(self.active_portfolio, signal, "active")
             if opened:
                 # C1: Record timestamp to enforce minimum spacing between active opens
-                self._last_active_open_ts = time.time()
+                self._last_active_open_ts = clock.now()
             new_this_cycle += 1
             if len(self.active_portfolio.positions) >= session_cap:
                 break
@@ -1592,7 +1592,7 @@ class DualEngine:
           • Emergency: triggered when accuracy < 0.50 (matches the gate in ML filter),
                        but backs off to 24 h if a retrain produced no meaningful improvement.
         """
-        now = time.time()
+        now = clock.now()
         current_acc = self.lgbm.get_accuracy(regime) or self.lgbm.get_accuracy("global")
         EMERGENCY_THRESHOLD = 0.50   # same as gate in ML filter blocks
 
@@ -1836,7 +1836,7 @@ class DualEngine:
                     continue
 
                 ev[name] = dict(_EV_DEFAULTS[name])
-                ev[name]["reverted_at"] = datetime.now(timezone.utc).isoformat()
+                ev[name]["reverted_at"] = clock.utcnow().isoformat()
                 ev[name]["reverted_reason"] = reason
                 reverted.append(name)
                 self.log.warning(
@@ -1944,7 +1944,7 @@ class DualEngine:
         dd_action = output.get("drawdown_action", "none")
         if dd_action == "pause_active":
             self.log.warning("[AIBrain] drawdown_action=pause_active — blocking new active trades")
-            self._active_paused_until = time.time() + 3600  # pause 1 h
+            self._active_paused_until = clock.now() + 3600  # pause 1 h
         elif steer and dd_action == "close_passive_weakest":
             weakest = min(
                 self.passive_portfolio.positions,
@@ -2007,7 +2007,7 @@ class DualEngine:
     # ── reporting ───────────────────────────────────────────────────────────────
 
     def _report(self) -> None:
-        now = time.time()
+        now = clock.now()
         if now - self.last_report_at < 3600:
             return
         self.last_report_at = now
@@ -2077,7 +2077,7 @@ class DualEngine:
             )
 
         # Once-daily Telegram/Discord summary (fires on the first report of each UTC day)
-        today = datetime.now(timezone.utc).toordinal()
+        today = clock.utcnow().toordinal()
         if today != self._last_alert_day:
             self._last_alert_day = today
             stats        = self.risk_manager.get_strategy_stats()
@@ -2122,8 +2122,8 @@ class DualEngine:
             )
 
         # Daily autopilot report (fires once per day at market close ~23:00 UTC)
-        hour = datetime.now(timezone.utc).hour
-        today_ord = datetime.now(timezone.utc).toordinal()
+        hour = clock.utcnow().hour
+        today_ord = clock.utcnow().toordinal()
         if hour == 23 and today_ord != self._last_report_day:
             self._last_report_day = today_ord
             from research.daily_report import DailyAutopilot

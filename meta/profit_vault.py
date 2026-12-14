@@ -17,9 +17,9 @@ Vault balance persists across restarts.
 """
 
 from __future__ import annotations
+from core import clock
 
 import json
-from datetime import datetime, timezone
 
 from config.settings import STORAGE_DIR
 from meta.daily_profit_engine import THB_PER_USD
@@ -60,7 +60,7 @@ class ProfitVault:
                 "total_earned":    round(self._total_earned, 2),
                 "total_withdrawn": round(self._total_withdrawn, 2),
                 "log":             self._log[-180:],
-                "saved_at":        datetime.now(timezone.utc).isoformat(),
+                "saved_at":        clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -74,7 +74,7 @@ class ProfitVault:
 
         Returns the deposited amount (0.0 if nothing deposited).
         """
-        today = datetime.now(timezone.utc).toordinal()
+        today = clock.utcnow().toordinal()
         if today == self._today_ordinal:
             return 0.0
         if daily_profit_engine.get_phase() != "LOCKED":
@@ -90,7 +90,7 @@ class ProfitVault:
         self._total_earned    = round(self._total_earned + withdrawable, 2)
 
         self._log.append({
-            "ts":      datetime.now(timezone.utc).isoformat(),
+            "ts":      clock.utcnow().isoformat(),
             "type":    "deposit",
             "amount":  round(withdrawable, 2),
             "balance": round(self._balance, 2),
@@ -111,7 +111,7 @@ class ProfitVault:
         self._total_withdrawn = round(self._total_withdrawn + amount, 2)
 
         self._log.append({
-            "ts":      datetime.now(timezone.utc).isoformat(),
+            "ts":      clock.utcnow().isoformat(),
             "type":    "withdraw",
             "amount":  round(amount, 2),
             "amount_thb": round(amount * THB_PER_USD, 0),

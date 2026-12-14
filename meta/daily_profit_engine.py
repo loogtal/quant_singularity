@@ -18,7 +18,7 @@ Withdrawal logic:
 """
 
 import json
-from datetime import datetime, timezone
+from core import clock
 from config.settings import _env_float, STORAGE_DIR
 
 _WITHDRAWAL_LOG = STORAGE_DIR / "withdrawal_log.json"
@@ -47,7 +47,7 @@ _PHASE_MULT = {
 
 
 def _utc_today() -> int:
-    return datetime.now(timezone.utc).toordinal()
+    return clock.utcnow().toordinal()
 
 
 class DailyProfitEngine:
@@ -83,7 +83,7 @@ class DailyProfitEngine:
             _STATE_FILE.write_text(json.dumps({
                 "day":      self._day,
                 "pnl":      round(self._pnl, 4),
-                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "saved_at": clock.utcnow().isoformat(),
             }, indent=2))
         except Exception:
             pass
@@ -184,7 +184,7 @@ class DailyProfitEngine:
         try:
             records = json.loads(_WITHDRAWAL_LOG.read_text()) if _WITHDRAWAL_LOG.exists() else []
             records.append({
-                "ts":           datetime.now(timezone.utc).isoformat(),
+                "ts":           clock.utcnow().isoformat(),
                 "amount_usdt":  round(amount, 2),
                 "amount_thb":   round(amount * THB_PER_USD, 0),
             })
