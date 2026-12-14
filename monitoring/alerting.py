@@ -52,6 +52,9 @@ class Alerting:
     def data_feed(self, detail: str):
         self._broadcast("📡 DATA FEED", detail, color=15158332, critical=True)
 
+    def api_health(self, detail: str):
+        self._broadcast("🛰 EXCHANGE API", detail, color=15158332, critical=True)
+
     # ── daily target reached → withdrawal notification ────────────────────────
 
     def daily_target_reached(

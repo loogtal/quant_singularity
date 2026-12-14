@@ -788,6 +788,72 @@ def test_stale_feed_alerts_once_and_stops_new_entries():
     assert len(sent) == 2 and "recovered" in sent[1], sent
 
 
+def test_api_errors_and_latency_reach_telegram_and_api_status():
+    """T5: exchange call failures or slowness alert Telegram once (and once on
+    recovery), and /api/status shows feed and API health."""
+    import json
+    import logging
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import monitoring.dashboard as dash
+    from core.dual_engine import DualEngine
+    from monitoring import api_health
+    from monitoring.alerting import Alerting
+
+    def boom():
+        raise ConnectionError("418 I'm a teapot")
+
+    telegram = []
+    alerting = Alerting.__new__(Alerting)   # real Alerting, fake notifiers
+    alerting.enabled = False                # QS_ALERTS off: safety alerts still go out
+    alerting.discord = SimpleNamespace(send=lambda *a, **k: None)
+    alerting.telegram = SimpleNamespace(send=telegram.append)
+    eng = SimpleNamespace(_api_down=None, _feed_down=None, log=logging.getLogger("test"), alerting=alerting)
+
+    api_health._calls.clear()
+    try:
+        for _ in range(30):
+            try:
+                api_health.timed(boom)
+            except ConnectionError:
+                pass
+        DualEngine._watch_api_health(eng)
+        DualEngine._watch_api_health(eng)
+        assert len(telegram) == 1 and "error rate 100%" in telegram[0], telegram
+        for _ in range(200):
+            api_health.timed(lambda: 1)
+        DualEngine._watch_api_health(eng)
+        assert len(telegram) == 2 and "healthy" in telegram[1], telegram
+
+        api_health._calls.extend([(True, 5.0)] * 30)   # slow, not failing
+        assert "p95" in api_health.problem(), api_health.snapshot()
+
+        saved = []
+        stub = SimpleNamespace(
+            _portfolio_totals=lambda: {"equity": 1.0}, _last_intel=None,
+            risk_manager=SimpleNamespace(get_strategy_stats=lambda: {}),
+            _dual_status=lambda t, s: {}, _combined_portfolio_status=lambda t: {},
+            _performance_status=lambda t, s: {}, _portfolio_snapshot=lambda: {},
+            _feed_down="stale: newest bar closed 40 min ago",
+            state_manager=SimpleNamespace(save_state=saved.append, update_equity=lambda e: None))
+        DualEngine._persist_state(stub)
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "system_state.json").write_text(json.dumps(saved[0]))
+        old = dash.STATE_FILE, dash.STORAGE_DIR
+        dash.STATE_FILE, dash.STORAGE_DIR = tmp / "system_state.json", tmp
+        try:
+            status = json.loads(dash.DashboardHandler._state(None))
+        finally:
+            dash.STATE_FILE, dash.STORAGE_DIR = old
+        mon = status["monitoring"]
+        assert mon["feed"].startswith("stale"), mon
+        assert mon["api"]["calls"] == 200 and mon["api"]["p95_ms"] >= 5000, mon
+    finally:
+        api_health._calls.clear()
+
+
 def test_regime_shift_lock_does_not_stop_out_losing_passive_positions():
     """The breakeven lock moved every passive stop to entry ±0.05%, even on
     positions already under water, so the next check closed them as STOP_LOSS."""

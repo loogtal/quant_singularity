@@ -11,6 +11,7 @@ from config.settings import (
     LIVE_MODE,
 )
 from data.validation import ohlcv_problem
+from monitoring import api_health
 
 
 class BinanceClient:
@@ -56,7 +57,7 @@ class BinanceClient:
         ex = BinanceClient._exchange
         if ex:
             try:
-                ticker = ex.fetch_ticker(symbol)
+                ticker = api_health.timed(ex.fetch_ticker, symbol)
                 # Update cache on success
                 BinanceClient._ticker_cache[symbol] = {
                     "ticker": ticker,
@@ -82,7 +83,7 @@ class BinanceClient:
                 # Closed bars only, as replays see them (data/pit_exchange.py):
                 # Binance also returns the bar still forming, whose close moves
                 # every cycle. Stops still use the live ticker price.
-                bars = ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit + 1)
+                bars = api_health.timed(ex.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit + 1)
                 tf_ms = ccxt.Exchange.parse_timeframe(timeframe) * 1000
                 now_ms = clock.now() * 1000
                 bars = [b for b in bars if b[0] + tf_ms <= now_ms][-limit:]

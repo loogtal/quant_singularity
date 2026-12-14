@@ -25,6 +25,7 @@ from meta.market_intelligence import MarketIntelligence
 from meta.market_state import MarketState
 from models.online_learner import OnlineLearner
 from models.predictor import MLPredictor
+from monitoring import api_health
 from monitoring.alerting import Alerting
 from monitoring.dashboard import DashboardServer
 from portfolio.capital_allocator import DualCapitalAllocator
@@ -154,7 +155,8 @@ class DualEngine:
         self._cooldowns:    dict[str, float] = {}   # f"{strategy}:{symbol}" → expiry ts
         self._conflict_logged: dict[str, float] = {}  # symbol → last log ts (rate-limit spam)
         self._prev_regime:      str = ""
-        self._feed_down:        bool = False
+        self._feed_down:        str | None = None   # why the feed can't be traded on
+        self._api_down:         str | None = None   # monitoring/api_health.py problem
         self._active_idle_cycles: int = 0
         self.cycle = 0
         self.last_report_at = clock.now()
@@ -2215,6 +2217,8 @@ class DualEngine:
             "portfolio":          self._combined_portfolio_status(totals),
             "performance":        self._performance_status(totals, strategy_stats),
             "portfolio_snapshot": self._portfolio_snapshot(),
+            # ponytail: feed is as of the last unhalted cycle (halted cycles skip the check)
+            "monitoring":         {"feed": self._feed_down or "ok", "api": api_health.snapshot()},
         }
         if market_state is not None:
             payload["market"] = market_state
@@ -2398,8 +2402,21 @@ class DualEngine:
         elif not problem and self._feed_down:
             self.log.info("[Feed] recovered, entries resume")
             self.alerting.data_feed("Feed recovered, entries resume")
-        self._feed_down = bool(problem)
+        self._feed_down = problem
         return problem
+
+    def _watch_api_health(self) -> None:
+        """Alert once when exchange calls start failing or slowing, once when
+        they recover. Alert only: bad data already stops entries via the feed
+        check. ponytail: no hysteresis, add one if it flaps at the threshold."""
+        problem = api_health.problem()
+        if problem and not self._api_down:
+            self.log.error(f"[API] {problem}")
+            self.alerting.api_health(problem)
+        elif not problem and self._api_down:
+            self.log.info("[API] healthy again")
+            self.alerting.api_health("Exchange API healthy again")
+        self._api_down = problem
 
     def _cycle(self) -> None:
         """One pass of the trading loop. run() repeats it on the wall clock;
@@ -2441,6 +2458,7 @@ class DualEngine:
         # Orders from a crash or an unread timeout are settled first; settling
         # reconciles, which may latch the halt checked next.
         unsettled = self._orders_unsettled()
+        self._watch_api_health()
 
         _halted = halt_reason()
         if _halted:
