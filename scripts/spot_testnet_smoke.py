@@ -9,6 +9,7 @@ QS_MARKET=spot: it never touches mainnet.
 """
 
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config.settings import BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNET, MARKET  # noqa: E402
 from exchange.binance_spot import SpotExchange  # noqa: E402
 from execution.live_broker import LiveBroker  # noqa: E402
+from execution.order_ledger import OrderLedger  # noqa: E402
 from risk.live_safety import LiveSafety  # noqa: E402
 
 SYMBOL, USDT = "BTC/USDT:USDT", 20.0
@@ -32,6 +34,7 @@ def main() -> int:
     b = LiveBroker.__new__(LiveBroker)          # __init__ wants QS_LIVE_MODE=true
     b._ex, b.safety, b._leverage_set = ex, LiveSafety(), set()
     b._log_order = lambda data: print("  order:", data)   # keep storage/orders.jsonl for real orders
+    b.orders = OrderLedger(Path(tempfile.mkdtemp(prefix="qs-smoke-")) / "orders.db")   # and orders.db
     px = b.get_price(SYMBOL)
     fill = b.execute_order(SYMBOL, "LONG", USDT / px, equity=USDT * 10, leverage=1, stop_loss=px * 0.95)
     print(f"open: {fill}")

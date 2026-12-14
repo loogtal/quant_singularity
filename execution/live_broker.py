@@ -24,6 +24,7 @@ from config.settings import (BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNE
 from data.binance_client import BinanceClient
 from data.market_data import MarketData
 from exchange.binance_spot import SpotExchange
+from execution.order_ledger import OrderLedger
 from risk.live_safety import LiveSafety
 
 _ORDER_LOG = STORAGE_DIR / "orders.jsonl"
@@ -58,6 +59,7 @@ class LiveBroker:
             raise RuntimeError("LiveBroker requires BINANCE_API_KEY and BINANCE_API_SECRET")
 
         self._leverage_set: set[str] = set()   # symbols where leverage already applied
+        self.orders = OrderLedger(STORAGE_DIR / "orders.db")   # every order, before it is sent
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -138,14 +140,19 @@ class LiveBroker:
         # blindly resending turned one timeout into a doubled position.
         client_id = f"qs-{uuid.uuid4().hex[:24]}"
         params = {**params, "newClientOrderId": client_id}
+        reduce = bool(params.get("reduceOnly"))
+        self.orders.intent(client_id, symbol, order_side, "market", size, "exit" if reduce else "entry", reduce)
         last_err = None
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                return self._ex.create_market_order(
+                order = self._ex.create_market_order(
                     symbol=symbol, side=order_side, amount=size, params=params
                 )
             except Exception as e:
                 last_err = e
+            else:
+                self.orders.record(client_id, order)
+                return order
             time.sleep(RETRY_DELAY_SEC)
             try:
                 found = self._find_order(symbol, client_id)
@@ -153,14 +160,17 @@ class LiveBroker:
                 # Can't tell whether it went through: resending could double the
                 # position, so stop. Reconciliation has to settle it.
                 print(f"[LiveBroker] order {client_id} state UNKNOWN ({e}) — not resending")
+                self.orders.update(client_id, "unknown")       # entries wait until it is settled
                 self._log_order({"symbol": symbol, "side": order_side, "size": size,
                                  "client_id": client_id, "status": "UNKNOWN",
                                  "error": str(last_err)})
                 return None
             if found is not None:
+                self.orders.record(client_id, found)
                 return found
             print(f"[LiveBroker] retry {attempt}/{MAX_RETRIES}: {last_err}")
         print(f"[LiveBroker] all retries failed: {last_err}")
+        self.orders.update(client_id, "rejected")
         return None
 
     def _maker_entry(self, symbol: str, order_side: str, size: float,
@@ -180,6 +190,7 @@ class LiveBroker:
             # Rest on our own side so the order is a maker (won't cross the spread).
             px = bid if order_side == "buy" else ask
             px = float(self._ex.price_to_precision(symbol, px))
+            self.orders.intent(client_id, symbol, order_side, "limit", size, "entry")
             order = self._ex.create_order(
                 symbol, "limit", order_side, size, px,
                 params={**params, "postOnly": True, "newClientOrderId": client_id},
@@ -192,7 +203,7 @@ class LiveBroker:
                 order = None
             if order is None:
                 print(f"[LiveBroker] maker entry rejected for {symbol}: {e}")
-                return None
+                return None        # an intent row left behind is settled next cycle
 
         oid = order.get("id")
         waited = 0.0
@@ -205,14 +216,17 @@ class LiveBroker:
                 continue
             status = (o.get("status") or "").lower()
             if status in ("closed", "filled") and float(o.get("filled", 0)) > 0:
+                self.orders.record(client_id, o)
                 return o
             if status in ("canceled", "cancelled", "rejected", "expired"):
+                self.orders.record(client_id, o)
                 return o if float(o.get("filled") or 0) > 0 else None
         # Timed out → cancel, then keep whatever part DID fill. Returning None
         # here used to leave a partial fill on the exchange that nothing tracked.
         self.cancel_order(symbol, oid, stop=False)
         try:
             o = self._ex.fetch_order(oid, symbol)
+            self.orders.record(client_id, o)       # still open → settled next cycle
             if float(o.get("filled") or 0) > 0:
                 print(f"[LiveBroker] maker entry for {symbol} partially filled "
                       f"({o.get('filled')}/{size}) — keeping the filled part")
@@ -238,15 +252,19 @@ class LiveBroker:
             return None
         close_side = "sell" if side == "LONG" else "buy"
         size = self._round_size(symbol, size)
+        client_id = f"qs-{uuid.uuid4().hex[:24]}"     # ccxt sends it as clientAlgoId on futures
         try:
+            self.orders.intent(client_id, symbol, close_side, "stop_market", size, "stop", True)
             order = self._ex.create_order(
                 symbol, "STOP_MARKET", close_side, size,
                 params={
                     "stopPrice":  round(stop_price, 8),
                     "reduceOnly": True,
                     "workingType": "MARK_PRICE",
+                    "newClientOrderId": client_id,
                 },
             )
+            self.orders.record(client_id, order)
             self._log_order({
                 "symbol": symbol, "side": side, "size": size,
                 "stop_price": stop_price, "direction": "STOP_PLACED",
@@ -255,6 +273,10 @@ class LiveBroker:
             return order.get("id")
         except Exception as e:
             print(f"[LiveBroker] failed to place stop order for {symbol}: {e}")
+            try:
+                self.orders.update(client_id, "rejected")
+            except Exception:
+                pass
             return None
 
     def cancel_order(self, symbol: str, order_id: str | None, stop: bool = True) -> None:
@@ -266,6 +288,7 @@ class LiveBroker:
             # regular endpoint, failed, and the old stop stayed live — where it
             # could close the NEXT position on the same symbol.
             self._ex.cancel_order(order_id, symbol, {"trigger": True} if stop else {})
+            self.orders.cancelled(order_id)
             self._log_order({"symbol": symbol, "order_id": order_id,
                              "direction": "STOP_CANCELLED" if stop else "CANCELLED"})
         except Exception as e:

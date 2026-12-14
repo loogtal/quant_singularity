@@ -2369,6 +2369,22 @@ class DualEngine:
                     self.log.exception("[DualEngine] state persist failed after error")
             time.sleep(LOOP_DELAY_SECONDS)
 
+    def _orders_unsettled(self) -> str | None:
+        """Live: why new entries must wait — an order from a crash or an unread
+        timeout whose outcome isn't settled with the exchange yet (BLUEPRINT T4)."""
+        ledger = getattr(self.broker, "orders", None)
+        if ledger is None or not ledger.in_flight():        # paper, or nothing pending
+            return None
+        try:
+            settled = ledger.settle(self.broker._ex)
+        except Exception as exc:
+            self.log.warning(f"[Orders] in-flight orders not settled, no new entries: {exc}")
+            return str(exc)
+        for line in settled:
+            self.log.warning(f"[Orders] settled {line}")
+        self._reconcile("orders settled")   # a filled entry the books lack halts now
+        return None
+
     def _feed_problem(self) -> str | None:
         """Why the reference 15m feed can't be traded on (data/validation.py),
         alerting once when it goes bad and once when it recovers."""
@@ -2422,6 +2438,10 @@ class DualEngine:
         if self.cycle % self.RECON_EVERY_CYCLES == 0:
             self._reconcile("periodic")
 
+        # Orders from a crash or an unread timeout are settled first; settling
+        # reconciles, which may latch the halt checked next.
+        unsettled = self._orders_unsettled()
+
         _halted = halt_reason()
         if _halted:
             # Open positions were already managed above (stops keep
@@ -2431,8 +2451,8 @@ class DualEngine:
             self._persist_state(market_state)
             return
 
-        # Same for a bad or stale reference feed: stops ran above, entries wait.
-        if self._feed_problem():
+        # Same for unsettled orders or a bad or stale reference feed: stops ran above, entries wait.
+        if unsettled or self._feed_problem():
             self._persist_state(market_state)
             return
 

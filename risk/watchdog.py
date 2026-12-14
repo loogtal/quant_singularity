@@ -19,6 +19,7 @@ Run: python scripts/watchdog.py  (launchd: scripts/com.quantsingularity.watchdog
 import json
 import os
 import time
+import uuid
 
 from config.settings import (
     BINANCE_API_KEY,
@@ -110,7 +111,8 @@ def flatten(ex) -> list[str]:
         except Exception as e:
             errors.append(f"{sym} cancel: {e}")
         try:
-            ex.create_order(sym, "market", side, n, params={"reduceOnly": True})
+            ex.create_order(sym, "market", side, n,
+                            params={"reduceOnly": True, "newClientOrderId": f"qs-{uuid.uuid4().hex[:24]}"})
         except Exception as e:
             errors.append(f"{sym} close: {e}")
     return errors

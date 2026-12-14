@@ -17,6 +17,8 @@ ponytail: the live price and signals come from the perp feed, which trades withi
 a few bp of spot; one open position per symbol (no same-symbol stacking).
 """
 
+import uuid
+
 import ccxt
 
 from core.logger import get_logger
@@ -120,7 +122,8 @@ class SpotExchange:
             except ccxt.InvalidOrder:
                 continue                               # nothing (or dust) left to protect
             try:
-                self.ex.create_order(s, "market", "sell", amt, None, {"stopLossPrice": trigger})
+                self.ex.create_order(s, "market", "sell", amt, None,
+                                     {"stopLossPrice": trigger, "newClientOrderId": f"qs-{uuid.uuid4().hex[:24]}"})
             except Exception as exc:                   # the watchdog flattens a stopless coin
                 _log.error(f"[Spot] CRITICAL: {s} {amt} held WITHOUT a stop, re-placing failed: {exc}")
 

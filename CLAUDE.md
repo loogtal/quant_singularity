@@ -11,6 +11,7 @@ The plan and task list are in docs/BLUEPRINT.md §6. Python: `.venv/bin/python`.
 3. **Live runs only human-approved versions.** Approval requires R:R, bounds and an edge_gate GO on the version's own params. Never auto-approve. Only `strategy_versions.py` writes `storage/strategy_versions.json`.
 4. **`storage/HALT` is created by code and removed only by a human.** Never delete it in code or tests.
 5. **Orders are idempotent.** Every order carries a `qs-<uuid>` client id. On a timeout, look the order up before resending; never resend blind.
+   Write it to `execution/order_ledger.py` as `intent` before sending; in-flight rows are settled with the exchange before any new entry.
 6. **Close before cancelling the stop.** If a close fails, keep the position and its stop on the books.
 7. **Secrets live in the macOS Keychain** (service `quant_singularity`), loaded by `config/settings.py`. Never put a secret in code, logs, tests, commits or prompts. Never print `.env` values.
 8. **Backtests must not see the future.** Data goes through `PointInTimeMarket`, and fees, slippage and funding are always charged.

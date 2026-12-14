@@ -424,7 +424,8 @@ class _FakeExchange:
         if type == "STOP_MARKET":
             if self.f["fail_stop"]:
                 raise ccxt.ExchangeError("stop rejected")
-            o = {"id": f"algo{len(self.orders) + 1}", "type": "stop", "status": "open"}
+            o = {"id": f"algo{len(self.orders) + 1}", "type": "stop", "status": "open",
+                 "clientOrderId": params.get("newClientOrderId")}
         else:   # post-only limit: rests, part of it fills
             o = {"id": str(len(self.orders) + 1), "clientOrderId": params.get("newClientOrderId"),
                  "type": "limit", "amount": amount, "filled": self.f["maker_fill"],
@@ -447,15 +448,17 @@ class _FakeExchange:
                 o["status"] = "canceled"
 
 
-def _live_broker(ex):
+def _live_broker(ex, ledger=None):
     from types import SimpleNamespace
 
     from execution.live_broker import LiveBroker
     from risk.live_safety import LiveSafety
+    from execution.order_ledger import OrderLedger
     b = LiveBroker.__new__(LiveBroker)          # skip __init__: it needs real keys
     b._ex, b.safety, b._leverage_set = ex, LiveSafety(), set()
     b.market = SimpleNamespace(get_price=lambda s: 100.0)
     b._log_order = lambda data: None            # keep storage/orders.jsonl clean
+    b.orders = OrderLedger(ledger or Path(tempfile.mkdtemp(prefix="qs-test-orders-")) / "orders.db")
     return b
 
 
@@ -1071,6 +1074,85 @@ def test_live_opens_only_engines_and_modes_with_a_go():
         de.LIVE_MODE = saved
 
 
+class _Killed(BaseException):
+    """The process dying mid-call: no `except Exception` sees it."""
+
+
+def test_every_live_order_is_on_disk_before_it_is_sent():
+    """Orders lived only in memory: a crash mid-send forgot an order the exchange
+    may have taken. Each is now an `intent` row first, then its outcome."""
+    ex = _FakeExchange()
+    b = _live_broker(ex)
+    seen = []
+    send = ex.create_market_order
+    ex.create_market_order = lambda symbol, side, amount, params: (
+        seen.append([r["status"] for r in b.orders.rows() if r["client_order_id"] == params["newClientOrderId"]])
+        or send(symbol, side, amount, params))
+    fill = b.execute_order(BTC, "LONG", 0.01, equity=5000, stop_loss=95.0)
+    b.close_position({**fill, "entry_price": fill["price"]})
+    assert seen == [["intent"], ["intent"]], seen                  # entry and exit, before sending
+    rows = {r["purpose"]: r for r in b.orders.rows()}
+    assert (rows["entry"]["status"], rows["entry"]["filled"], rows["exit"]["status"]) == ("filled", 0.01, "filled")
+    stop = rows["stop"]
+    assert stop["client_order_id"].startswith("qs-") and stop["status"] == "canceled", stop
+    assert [o for o in ex.orders if o["type"] == "stop"][0]["clientOrderId"] == stop["client_order_id"]
+    assert b.orders.in_flight() == []
+
+
+def test_order_killed_mid_send_is_settled_after_restart_not_resent():
+    """BLUEPRINT T4: a bot killed between send and reply, restarted, settles that
+    order with the exchange by its client id before opening anything new."""
+    import logging
+    from types import SimpleNamespace
+
+    import ccxt
+
+    from core.dual_engine import DualEngine
+
+    ex = _FakeExchange()
+    db = Path(tempfile.mkdtemp(prefix="qs-test-orders-")) / "orders.db"
+    send = ex.create_market_order
+
+    def accepted_then_killed(symbol, side, amount, params):
+        send(symbol, side, amount, params)
+        raise _Killed()
+
+    ex.create_market_order = accepted_then_killed
+    try:
+        _live_broker(ex, db).execute_order(BTC, "LONG", 0.01, equity=5000)
+        raise AssertionError("the kill did not happen")
+    except _Killed:
+        pass
+    ex.create_market_order = send
+
+    reconciled = []
+    eng = SimpleNamespace(broker=_live_broker(ex, db), log=logging.getLogger("test"),
+                          _reconcile=reconciled.append)               # the restarted bot
+    (row,) = eng.broker.orders.in_flight()
+    assert (row["status"], row["client_order_id"]) == ("intent", ex.orders[0]["clientOrderId"])
+    assert DualEngine._orders_unsettled(eng) is None
+    assert [(r["status"], r["exchange_order_id"], r["filled"]) for r in eng.broker.orders.rows()] == [("filled", "1", 0.01)]
+    assert len(ex.orders) == 1, "nothing resent"
+    assert reconciled, "a filled order the books may lack is reconciled now, not 20 cycles later"
+
+    # A resting entry from the dead process is cancelled, so it can't fill unseen later.
+    ex.orders.append({"id": "9", "clientOrderId": "qs-resting", "type": "limit", "amount": 0.01,
+                      "filled": 0.0, "status": "open"})
+    eng.broker.orders.intent("qs-resting", BTC, "buy", "limit", 0.01, "entry")
+    assert DualEngine._orders_unsettled(eng) is None
+    assert ("9", {}) in ex.cancels and eng.broker.orders.in_flight() == []
+
+    # Exchange unreadable: the row stays in flight and entries wait.
+    eng.broker.orders.intent("qs-unread", BTC, "buy", "market", 0.01, "entry")
+
+    def unreadable(*a, **k):
+        raise ccxt.NetworkError("down")
+
+    ex.fetch_order = unreadable
+    assert DualEngine._orders_unsettled(eng), "no new entries while an order is unsettled"
+    assert [r["client_order_id"] for r in eng.broker.orders.in_flight()] == ["qs-unread"]
+
+
 class _SpotFake:
     """ccxt.binance spot in memory: lot step 0.00001, 0.1% fee taken from the coin
     bought, stops lock their coins, and Binance spot rejects reduceOnly."""
@@ -1348,7 +1430,9 @@ def test_watchdog_flattens_and_halts_only_after_repeated_breach():
             assert dr.halt_reason() is None and ex.calls == [], "a passing glitch must not flatten"
 
             strikes = wd.guard(ex, {}, strikes, said.append)
-            assert ex.calls == [("cancel", "ETH"), ("ETH", "market", "buy", 2.0, {"reduceOnly": True})]
+            cancel, (sym, typ, side, n, params) = ex.calls
+            assert cancel == ("cancel", "ETH") and (sym, typ, side, n) == ("ETH", "market", "buy", 2.0)
+            assert params["reduceOnly"] and params["newClientOrderId"].startswith("qs-"), params   # rule 5
             assert "watchdog: ETH" in dr.halt_reason() and "flattened" in said[0]
             assert wd.guard(ex, {}, strikes, said.append) == {}, "flat account: nothing left to flag"
         finally:
