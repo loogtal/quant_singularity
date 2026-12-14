@@ -1,8 +1,8 @@
 """Replay the REAL DualEngine over a recorded dataset (BLUEPRINT T1).
 
     python scripts/record_replay_data.py --days 30           # once
-    python backtest/engine_replay.py storage/replay/<file>.pkl [--days 7]
-        [--step-min 15] [--params params.json] [--out result.json]
+    python backtest/engine_replay.py storage/replay/<file>.json.gz [--days 7]
+        [--step-min 15] [--check-min 1] [--params params.json] [--out result.json]
 
 Calls DualEngine._cycle() at simulated times, with:
   - core.clock frozen at each step, so every time gate reads sim time;
@@ -15,10 +15,13 @@ Calls DualEngine._cycle() at simulated times, with:
 Off in replay: AI brain and strategy evolver (live runs neither), alerts, news,
 dashboard. LGBM retrains on its schedule from closed bars only, as live does.
 
-ponytail: one cycle per step (default 15m; live cycles every ~15s), so stops
-and TPs are checked on bar closes, not intra-bar wicks, and cycle-count logic
-(regime debounce, idle fallback) runs slower in sim time. Upgrade: record 1m
-bars and step 1m. The universe is the coins recorded (survivorship bias).
+ponytail: one full cycle per step (default 15m; live cycles every ~15s), so
+entries and cycle-count logic (regime debounce, idle fallback) run slower in
+sim time. Between cycles the engine's own position management (stops, TPs,
+trailing) runs every --check-min minutes on the finest bars recorded, so with
+1m bars stops see 1m closes; moves inside a minute stay unseen. Upgrade: full
+cycles every 1m if entry timing matters. The universe is the coins recorded
+(survivorship bias).
 """
 import argparse
 import json
@@ -56,7 +59,7 @@ class _Null:
 
 
 def replay(dataset: dict, days: float | None = None, step_min: int = 15,
-           params: dict | None = None) -> dict:
+           params: dict | None = None, check_min: int = 1) -> dict:
     """Run in a process that called _isolate() first."""
     import logging
 
@@ -91,7 +94,7 @@ def replay(dataset: dict, days: float | None = None, step_min: int = 15,
         if type(h) is logging.StreamHandler:
             h.setLevel(logging.WARNING)
 
-    equity, errors, t = [], 0, start
+    equity, errors, checks, t = [], 0, 0, start
     while t <= end:
         clock.freeze(t / 1000)
         try:
@@ -100,6 +103,17 @@ def replay(dataset: dict, days: float | None = None, step_min: int = 15,
             errors += 1
             eng.log.error(f"[Replay] cycle error at {clock.utcnow():%Y-%m-%d %H:%M}: {exc}", exc_info=True)
         equity.append([t, round(eng.passive_portfolio.equity, 4), round(eng.active_portfolio.equity, 4)])
+        # Live re-checks stops every ~15s; between cycles the replay re-runs the
+        # engine's own position management on each closed 1m bar.
+        for m in range(check_min, step_min if t < end else 0, check_min):
+            clock.freeze((t + m * 60_000) / 1000)
+            checks += 1
+            try:
+                eng._manage_open_positions()
+            except Exception as exc:
+                errors += 1
+                eng.log.error(f"[Replay] position check error at {clock.utcnow():%Y-%m-%d %H:%M}: {exc}",
+                              exc_info=True)
         t += step
 
     trades = []
@@ -115,6 +129,7 @@ def replay(dataset: dict, days: float | None = None, step_min: int = 15,
                 for pf in (eng.passive_portfolio, eng.active_portfolio) for p in pf.positions]
     start_eq = PASSIVE_CAPITAL + ACTIVE_CAPITAL
     return {"start_ms": start, "end_ms": end, "step_min": step_min, "cycles": len(equity),
+            "checks": checks, "check_min": check_min,
             "errors": errors, "network_attempts": NETWORK_ATTEMPTS[0],
             "start_equity": start_eq, "end_equity": round(equity[-1][1] + equity[-1][2], 4),
             "trades": trades, "open_positions": open_pos, "equity": equity}
@@ -127,7 +142,7 @@ def _summary(res: dict) -> str:
     for t in res["trades"]:
         by.setdefault(f"{t['strategy']}/{t['signal_mode'] or '-'}", []).append(t["pnl"] or 0.0)
     lines = [f"{day(res['start_ms'])} → {day(res['end_ms'])} UTC, {res['cycles']} cycles "
-             f"of {res['step_min']}m, {res['errors']} cycle errors, "
+             f"of {res['step_min']}m + {res['checks']} position checks, {res['errors']} errors, "
              f"{res['network_attempts']} blocked network calls",
              f"equity {res['start_equity']:.2f} → {res['end_equity']:.2f} "
              f"({(res['end_equity'] / res['start_equity'] - 1) * 100:+.2f}%), "
@@ -144,6 +159,7 @@ def main() -> None:
     p.add_argument("dataset", type=Path)
     p.add_argument("--days", type=float, help="replay only the last N days (default: all)")
     p.add_argument("--step-min", type=int, default=15)
+    p.add_argument("--check-min", type=int, default=1, help="position checks between cycles")
     p.add_argument("--params", type=Path, help='JSON {"active": {...}, "passive": {...}}')
     p.add_argument("--out", type=Path)
     a = p.parse_args()
@@ -152,7 +168,8 @@ def main() -> None:
     _isolate(storage)
     from data.pit_exchange import load_dataset
     dataset = load_dataset(a.dataset)
-    res = replay(dataset, a.days, a.step_min, json.loads(a.params.read_text()) if a.params else None)
+    res = replay(dataset, a.days, a.step_min, json.loads(a.params.read_text()) if a.params else None,
+                 a.check_min)
     res["storage"] = str(storage)
     print(_summary(res))
     print(f"replay state and log: {storage}")

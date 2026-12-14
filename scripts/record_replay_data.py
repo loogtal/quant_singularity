@@ -29,7 +29,9 @@ from scripts.backtest_real_active import _fetch_paginated
 
 # Bars the engine reads before the first replayed bar (largest `limit` any
 # component asks for: passive 1d/4h=260, scanner 1d=220, 1w=40, LGBM retrain 15m=2000).
-WARMUP = {"15m": 2050, "1h": 80, "4h": 270, "1d": 270, "1w": 45}
+# 1m: no indicator reads it; the replay checks stops on it (and tickers use the
+# last 24h of it), so a day of warmup.
+WARMUP = {"1m": 1440, "15m": 2050, "1h": 80, "4h": 270, "1d": 270, "1w": 45}
 ALWAYS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "BNB/USDT:USDT",
           "XRP/USDT:USDT", "LINK/USDT:USDT"]
 

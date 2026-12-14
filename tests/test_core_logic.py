@@ -1205,6 +1205,44 @@ def test_engine_replay_is_isolated_offline_and_deterministic():
         pass
 
 
+def test_engine_replay_stops_on_a_wick_inside_a_15m_bar():
+    """Live checks stops every ~15s. A 1m dip through the stop that recovers
+    by the 15m close used to go unseen by the replay, which made it optimistic."""
+    import json
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp())
+    _synthetic_recording(tmp / "rec.json.gz")
+    probe = f"""
+import json, tempfile
+from pathlib import Path
+import backtest.engine_replay as r
+d = Path(tempfile.mkdtemp(prefix="qs-replay-")); r._isolate(d)
+from data.pit_exchange import load_dataset
+ds = load_dataset({str(tmp / "rec.json.gz")!r})
+sym, start = "BTC/USDT:USDT", ds["end_ms"] - 6 * 3_600_000
+bars = ds["ohlcv"][(sym, "15m")]
+px = next(b[4] for b in bars if b[0] + 900_000 == start)
+one = [[o + k * 60_000, c, c, c, c, v / 15] for o, _, _, _, c, v in bars for k in range(15)]
+for b in one:
+    if b[0] == start + 4 * 60_000:   # one 1m bar, closed at start+5m, far below the stop
+        b[3] = b[4] = px * 0.85
+ds["ohlcv"][(sym, "1m")] = one
+pos = dict(symbol=sym, side="LONG", strategy="passive", entry_price=px, size=1.0, position_value=px,
+           stop_loss=px * 0.9, take_profit=px * 1.5, opened_at=start / 1000)
+(d / "system_state.json").write_text(json.dumps(
+    {{"portfolio_snapshot": {{"passive": {{"open_positions": [pos]}}, "active": {{}}}}}}))
+res = r.replay(ds, days=0.25)
+print(json.dumps({{"px": px, "start": start, "trades": [t for t in res["trades"] if t["symbol"] == sym]}}))
+"""
+    p = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300, cwd=root)
+    assert p.returncode == 0, p.stderr[-2000:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    stops = [t for t in out["trades"] if t["reason"] == "STOP_LOSS" and t["side"] == "LONG"]
+    assert stops, out["trades"]
+    assert abs(stops[0]["exit_price"] / (out["px"] * 0.85) - 1) < 0.01, stops[0]
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():
