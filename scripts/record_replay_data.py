@@ -1,6 +1,6 @@
 """Record a fixed dataset for point-in-time replays (data/pit_exchange.py).
 
-    python scripts/record_replay_data.py --days 30 --top 25
+    python scripts/record_replay_data.py --days 30 --top 25 [--end 2026-11-14]
     -> storage/replay/<end date>_<days>d.json.gz
 
 Holds, for today's top-N USDT perps by volume plus the coins market intel and
@@ -38,7 +38,7 @@ ALWAYS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "BNB/USDT:USDT",
 
 def _ohlcv(ex, sym: str, tf: str, days: int, now_ms: int) -> list:
     bars = WARMUP[tf] + days * TF_MS["1d"] // TF_MS[tf] + 1
-    df = _fetch_paginated(ex, sym, tf, bars)
+    df = _fetch_paginated(ex, sym, tf, bars, now_ms)
     return [[int(r.timestamp), r.open, r.high, r.low, r.close, r.volume]
             for r in df.itertuples() if r.timestamp + TF_MS[tf] <= now_ms]   # closed only
 
@@ -66,6 +66,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--top", type=int, default=25)
+    p.add_argument("--end", help="UTC date the window ends (default: now), for past windows")
     p.add_argument("--out", type=Path)
     a = p.parse_args()
 
@@ -74,6 +75,10 @@ def main() -> None:
     if ex is None:
         sys.exit("no Binance connection")
     now_ms = ex.milliseconds()
+    if a.end:
+        from datetime import datetime, timezone
+        now_ms = min(now_ms, int(datetime.strptime(a.end, "%Y-%m-%d")
+                                 .replace(tzinfo=timezone.utc).timestamp() * 1000))
     symbols = list(dict.fromkeys(client.list_usdt_futures()[:a.top] + _UNIVERSE + ALWAYS))
     start_ms = now_ms - a.days * TF_MS["1d"]
 
@@ -98,7 +103,8 @@ def main() -> None:
     tmp = out.with_name(out.name + ".tmp")
     with gzip.open(tmp, "wt") as f:   # plain JSON, read back by data.pit_exchange.load_dataset
         json.dump({"ohlcv": {f"{s}|{tf}": rows for (s, tf), rows in ohlcv.items()},
-                   "funding": funding, "fear_greed": fg, "symbols": symbols,
+                   "funding": {s: [r for r in v if r[0] <= now_ms] for s, v in funding.items()},
+                   "fear_greed": [r for r in fg if r[0] * 1000 <= now_ms], "symbols": symbols,
                    "start_ms": start_ms, "end_ms": now_ms}, f)
     tmp.replace(out)
     print(f"saved {out}  ({len(symbols)} symbols, {len(ohlcv)} series, {len(fg)} F&G days)")

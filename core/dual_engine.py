@@ -466,6 +466,24 @@ class DualEngine:
     def _round_trip_fee(cls, notional: float) -> float:
         return round(float(notional or 0.0) * cls.TAKER_FEE * 2, 4)
 
+    def _funding_cost(self, position: dict, notional: float) -> float:
+        """Funding settled while the position was open, as a cost; longs pay a
+        positive rate. Paper only: live, the exchange debits it from the wallet.
+        ponytail: entry notional, not mark at each settlement; unpriced (logged)
+        if the history can't be read."""
+        if LIVE_MODE or not notional:
+            return 0.0
+        try:
+            from data.binance_client import BinanceClient
+            now_ms = int(clock.now() * 1000)
+            rates = BinanceClient._exchange.fetch_funding_rate_history(
+                position["symbol"], since=int(position["opened_at"] * 1000) + 1, limit=1000)
+            total = sum(float(r["fundingRate"]) for r in rates if r["timestamp"] <= now_ms)
+        except Exception as exc:
+            self.log.warning(f"[Funding] {position['symbol']}: history unavailable, not charged: {exc}")
+            return 0.0
+        return round(float(notional) * total * (1 if position["side"] == "LONG" else -1), 4)
+
     def _close_position(
         self,
         portfolio: PortfolioEngine,
@@ -480,7 +498,8 @@ class DualEngine:
             # position used to vanish from tracking while still open.
             self.log.error(f"[Close] {position['symbol']} [{reason}] failed, position kept: {exc}")
             return 0.0
-        pnl = round(pnl - self._round_trip_fee(position.get("position_value", 0.0)), 4)
+        pv = position.get("position_value", 0.0)
+        pnl = round(pnl - self._round_trip_fee(pv) - self._funding_cost(position, pv), 4)
         portfolio.close_position(position["symbol"], pnl)
         self.risk_manager.record_trade(position["strategy"], pnl)
         self.state_manager.increment_trade(won=pnl >= 0)
@@ -637,7 +656,7 @@ class DualEngine:
         # together bill entry+exit on each half exactly once. Without this the
         # exited half paid nothing at all — every partial exit was free, biasing
         # both realised PnL and the per-mode edge stats optimistically.
-        pnl = round(pnl - self._round_trip_fee(half_value), 4)
+        pnl = round(pnl - self._round_trip_fee(half_value) - self._funding_cost(position, half_value), 4)
         leverage    = float(position.get("leverage", 1)) or 1.0
         margin      = position.get("margin", position["position_value"] / leverage)
         position["position_value"] = half_value

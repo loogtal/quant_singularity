@@ -96,12 +96,13 @@ _TF_MS = {"1m": 60_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000,
           "1d": 86_400_000, "1w": 604_800_000}
 
 
-def _fetch_paginated(ex, symbol: str, timeframe: str, total_bars: int) -> "pd.DataFrame":
+def _fetch_paginated(ex, symbol: str, timeframe: str, total_bars: int,
+                     end_ms: int | None = None) -> "pd.DataFrame":
     """Walk `since` forward in 1000-bar batches to gather multi-month history."""
     import time as _time
     from data.indicators import ohlcv_to_df
     tf_ms = _TF_MS[timeframe]
-    since = ex.milliseconds() - total_bars * tf_ms
+    since = (end_ms or ex.milliseconds()) - total_bars * tf_ms
     rows: list = []
     while True:
         batch = ex.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=1000)

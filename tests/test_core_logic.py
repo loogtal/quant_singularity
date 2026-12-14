@@ -1163,6 +1163,9 @@ def _synthetic_recording(path: Path, end_ms: int = 1_735_689_600_000) -> None:
                    "start_ms": end_ms - 86_400_000, "end_ms": end_ms}, f)
 
 
+REPLAY_SNAPSHOT = "86509f75efefa104"
+
+
 def test_engine_replay_is_isolated_offline_and_deterministic():
     """The real DualEngine replayed twice on the same recording gives the same
     trades and equity, writes only to its temp storage, and cannot reach the network."""
@@ -1185,6 +1188,11 @@ def test_engine_replay_is_isolated_offline_and_deterministic():
     a, b = runs
     assert a["cycles"] == 25 and a["errors"] == 0, (a["cycles"], a["errors"])
     assert (a["trades"], a["equity"], a["open_positions"]) == (b["trades"], b["equity"], b["open_positions"])
+    # Snapshot: any change to what the engine trades on this recording shows up here.
+    # If the change is intended, put the new digest in REPLAY_SNAPSHOT.
+    import hashlib
+    digest = hashlib.sha256(json.dumps([a["trades"], a["open_positions"]], sort_keys=True).encode()).hexdigest()[:16]
+    assert len(a["trades"]) >= 2 and digest == REPLAY_SNAPSHOT, (digest, len(a["trades"]))
     assert Path(a["storage"]) != real and (Path(a["storage"]) / "system_state.json").exists()
     for path, before in watched.items():
         assert (path.exists(), path.exists() and path.stat().st_mtime) == before, f"replay touched {path}"
@@ -1205,9 +1213,11 @@ def test_engine_replay_is_isolated_offline_and_deterministic():
         pass
 
 
-def test_engine_replay_stops_on_a_wick_inside_a_15m_bar():
-    """Live checks stops every ~15s. A 1m dip through the stop that recovers
-    by the 15m close used to go unseen by the replay, which made it optimistic."""
+def _replay_restored_btc_long(funding_rate=None) -> dict:
+    """Replay 6h of the synthetic recording with a passive BTC LONG restored from
+    state (opened 24h before the start, stop 10% below) and one 1m dip to -15%
+    at start+5m that recovers inside its 15m bar. funding_rate: every settled
+    BTC rate. Returns {"px", "start", "trades"} for BTC."""
     import json
     import subprocess
     root = Path(__file__).resolve().parent.parent
@@ -1220,7 +1230,7 @@ import backtest.engine_replay as r
 d = Path(tempfile.mkdtemp(prefix="qs-replay-")); r._isolate(d)
 from data.pit_exchange import load_dataset
 ds = load_dataset({str(tmp / "rec.json.gz")!r})
-sym, start = "BTC/USDT:USDT", ds["end_ms"] - 6 * 3_600_000
+sym, start, rate = "BTC/USDT:USDT", ds["end_ms"] - 6 * 3_600_000, {funding_rate!r}
 bars = ds["ohlcv"][(sym, "15m")]
 px = next(b[4] for b in bars if b[0] + 900_000 == start)
 one = [[o + k * 60_000, c, c, c, c, v / 15] for o, _, _, _, c, v in bars for k in range(15)]
@@ -1228,8 +1238,10 @@ for b in one:
     if b[0] == start + 4 * 60_000:   # one 1m bar, closed at start+5m, far below the stop
         b[3] = b[4] = px * 0.85
 ds["ohlcv"][(sym, "1m")] = one
+if rate is not None:
+    ds["funding"][sym] = [[t, rate] for t, _ in ds["funding"][sym]]
 pos = dict(symbol=sym, side="LONG", strategy="passive", entry_price=px, size=1.0, position_value=px,
-           stop_loss=px * 0.9, take_profit=px * 1.5, opened_at=start / 1000)
+           stop_loss=px * 0.9, take_profit=px * 1.5, opened_at=start / 1000 - 86_400)
 (d / "system_state.json").write_text(json.dumps(
     {{"portfolio_snapshot": {{"passive": {{"open_positions": [pos]}}, "active": {{}}}}}}))
 res = r.replay(ds, days=0.25)
@@ -1237,10 +1249,49 @@ print(json.dumps({{"px": px, "start": start, "trades": [t for t in res["trades"]
 """
     p = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300, cwd=root)
     assert p.returncode == 0, p.stderr[-2000:]
-    out = json.loads(p.stdout.strip().splitlines()[-1])
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def test_engine_replay_stops_on_a_wick_inside_a_15m_bar():
+    """Live checks stops every ~15s. A 1m dip through the stop that recovers
+    by the 15m close used to go unseen by the replay, which made it optimistic."""
+    out = _replay_restored_btc_long()
     stops = [t for t in out["trades"] if t["reason"] == "STOP_LOSS" and t["side"] == "LONG"]
     assert stops, out["trades"]
     assert abs(stops[0]["exit_price"] / (out["px"] * 0.85) - 1) < 0.01, stops[0]
+
+
+def test_paper_close_charges_funding_settled_while_open():
+    """Paper P&L (and so every replay) left out funding: a long held through
+    3 settlements at +0.01% must pay notional x 0.0003."""
+    free, paid = _replay_restored_btc_long(0.0), _replay_restored_btc_long(0.0001)
+    a, b = free["trades"][0], paid["trades"][0]
+    assert a["reason"] == b["reason"] == "STOP_LOSS", (a, b)
+    assert abs((a["pnl"] - b["pnl"]) - free["px"] * 0.0003) < 1e-3, (a["pnl"], b["pnl"], free["px"])
+
+
+def test_engine_gate_judges_each_mode_over_windows_and_fails_closed():
+    from scripts.edge_gate import _engine_verdicts
+
+    def tr(strategy, mode, *pnls):
+        return [{"strategy": strategy, "signal_mode": mode, "pnl": p} for p in pnls]
+
+    pnl = {  # per window: passive, momentum, breakout (only window 1), mean_reversion
+        0: tr("passive", "", 10) + tr("active", "momentum", 1) + tr("active", "breakout", 50)
+           + tr("active", "mean_reversion", 20),
+        1: tr("passive", "", 5) + tr("active", "momentum", -3) + tr("active", "mean_reversion", 20),
+        2: tr("passive", "", -2) + tr("active", "momentum", -1) + tr("active", "mean_reversion", 20),
+        3: tr("passive", "", 8) + tr("active", "momentum", 0.5)
+           + tr("active", "mean_reversion", 500, -450),   # ends up, but a 30% drawdown on the way
+    }
+    windows = [{"errors": 0, "trades": pnl[i]} for i in range(4)]
+    cap = {"passive": 3500, "active": 1500}
+    assert _engine_verdicts(windows, cap) == {
+        "passive": {"go": True, "modes": {}},
+        "active": {"go": False, "modes": {"breakout": False, "mean_reversion": False, "momentum": False}}}
+    assert _engine_verdicts(windows[:3], cap)["passive"]["go"] is False      # < 4 windows
+    windows[2]["errors"] = 1
+    assert _engine_verdicts(windows, cap)["passive"]["go"] is False          # replay error: fail closed
 
 
 # ── runner ───────────────────────────────────────────────────────────────────

@@ -91,6 +91,13 @@ class PitExchange:
         ts, rate = self._funding[symbol][i - 1]
         return {"symbol": symbol, "fundingRate": rate, "timestamp": ts}
 
+    def fetch_funding_rate_history(self, symbol, since=None, limit=None, params=None):
+        ts = self._funding_ts.get(symbol, [])
+        hi = bisect.bisect_right(ts, self.milliseconds())   # settled by now
+        lo = bisect.bisect_left(ts, since) if since is not None else max(0, hi - (limit or hi))
+        return [{"symbol": symbol, "fundingRate": r, "timestamp": t}
+                for t, r in self._funding[symbol][lo:hi][:limit]] if ts else []
+
     def fear_greed(self) -> float | None:
         """Drop-in for MarketIntelligence._fetch_real_fear_greed."""
         i = bisect.bisect_right(self._fg_ts, clock.now())

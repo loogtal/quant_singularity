@@ -19,6 +19,7 @@ A GO requires ALL of:
 Usage:
     python scripts/edge_gate.py                  # default quick check
     python scripts/edge_gate.py --active-months 3 --passive-months 18
+    python scripts/edge_gate.py --engine storage/replay/*_1m.json.gz   # real engine, 1 window per file
 """
 
 import argparse
@@ -109,6 +110,74 @@ def gate_passive(months: float, window_days: float, params: dict | None = None) 
     return _verdict("passive", rets, dds)
 
 
+def gate_engine(datasets: list, params: dict | None = None, jobs: int = 2) -> dict:
+    """GO/NO-GO per strategy/mode from the REAL DualEngine replayed over each
+    recorded window (backtest/engine_replay.py; one window per dataset).
+    Window return = that strategy/mode's closed-trade P&L (net of fees, slippage,
+    funding) over its engine's starting capital; DD = worst drop of that P&L.
+    ponytail: positions still open at a window's end are not counted."""
+    import json
+    import subprocess
+    import tempfile
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from config.dual_settings import ACTIVE_CAPITAL, PASSIVE_CAPITAL
+    root = Path(__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp(prefix="qs-gate-"))
+    if params:
+        (tmp / "params.json").write_text(json.dumps(params))
+
+    def run(i_ds):
+        i, ds = i_ds
+        cmd = [sys.executable, str(root / "backtest/engine_replay.py"), str(ds), "--out", str(tmp / f"w{i}.json")]
+        if params:
+            cmd += ["--params", str(tmp / "params.json")]
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
+        if p.returncode:
+            raise RuntimeError(f"replay of {ds} failed:\n{p.stderr[-2000:]}")
+        w = json.loads((tmp / f"w{i}.json").read_text())
+        day = lambda ms: time.strftime("%Y-%m-%d", time.gmtime(ms / 1000))  # noqa: E731
+        print(f"  window {i + 1} {day(w['start_ms'])}→{day(w['end_ms'])}: equity "
+              f"{(w['end_equity'] / w['start_equity'] - 1) * 100:+.2f}%, {len(w['trades'])} trades, "
+              f"{w['errors']} errors  [{Path(ds).name}]")
+        return w
+
+    print(f"\n[ENGINE] replaying {len(datasets)} window(s), {jobs} at a time …")
+    with ThreadPoolExecutor(jobs) as pool:
+        windows = list(pool.map(run, enumerate(datasets)))
+    return _engine_verdicts(windows, {"passive": PASSIVE_CAPITAL, "active": ACTIVE_CAPITAL})
+
+
+def _engine_verdicts(windows: list, capital: dict) -> dict:
+    """Per strategy/mode verdict from engine-replay results, one per window.
+    Fail-closed: any replay error makes every verdict NO-GO."""
+    keys = sorted({("passive", "") if t["strategy"] == "passive" else ("active", t["signal_mode"] or "")
+                   for w in windows for t in w["trades"]})
+    out = {"passive": {"go": False, "modes": {}}, "active": {"go": False, "modes": {}}}
+    errors = sum(w["errors"] for w in windows)
+    if errors:
+        print(f"  NO-GO for all: {errors} replay error(s) — the engine did not run cleanly")
+        out["active"]["modes"] = {m: False for s, m in keys if s == "active"}
+        return out
+    for strategy, mode in keys:
+        cap = capital[strategy]
+        rets, dds = [], []
+        for w in windows:
+            cum = peak = dd = 0.0
+            for t in w["trades"]:
+                if t["strategy"] == strategy and (strategy == "passive" or (t["signal_mode"] or "") == mode):
+                    cum += t["pnl"] or 0.0
+                    peak, dd = max(peak, cum), max(dd, peak - cum)
+            rets.append(cum / cap * 100)
+            dds.append(dd / cap * 100)
+        ok = _verdict(f"{strategy}/{mode}" if mode else strategy, rets, dds)
+        if strategy == "active":
+            out["active"]["modes"][mode] = ok
+        out[strategy]["go"] |= ok
+    return out
+
+
 def gate_version(strategy: str, params: dict) -> dict:
     """{"go", "modes"} for one strategy version's params, on the default windows.
     modes: per active mode tested here; live trades only the modes marked True."""
@@ -124,6 +193,10 @@ def main():
     p.add_argument("--active-window-days", type=float, default=10.0)
     p.add_argument("--passive-months", type=float, default=18.0)  # 18mo -> 5 x 90d windows; 12mo gave only 3 (< MIN_WINDOWS)
     p.add_argument("--passive-window-days", type=float, default=90.0)
+    p.add_argument("--engine", nargs="+", type=Path, metavar="DATASET",
+                   help="judge the REAL engine replayed over these recorded windows instead")
+    p.add_argument("--params", type=Path, help='with --engine: JSON {"active": {...}, "passive": {...}}')
+    p.add_argument("--jobs", type=int, default=2, help="with --engine: replays run at once")
     args = p.parse_args()
 
     print("=" * 64)
@@ -131,8 +204,13 @@ def main():
     print(f"  criteria: total>0, win-windows>={MIN_WIN_FRACTION:.0%}, worstDD<{MAX_DD:.0f}%")
     print("=" * 64)
 
-    active_go  = gate_active(args.active_months, args.active_window_days)
-    passive_go = gate_passive(args.passive_months, args.passive_window_days)
+    if args.engine:
+        import json
+        g = gate_engine(args.engine, json.loads(args.params.read_text()) if args.params else None, args.jobs)
+        active_go, passive_go = g["active"]["go"], g["passive"]["go"]
+    else:
+        active_go  = gate_active(args.active_months, args.active_window_days)
+        passive_go = gate_passive(args.passive_months, args.passive_window_days)
 
     print("\n" + "=" * 64)
     print(f"  ACTIVE : {'GO' if active_go else 'NO-GO'}")
