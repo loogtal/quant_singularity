@@ -44,6 +44,7 @@ from meta.ai_brain import AIBrain
 from risk.symbol_edge import SymbolEdgeTracker
 from self_evolve.strategy_lab import StrategyLab
 from research.performance_tracker import PerformanceTracker
+from strategy import carry
 from strategy.active_strategy import ActiveStrategy
 from strategy.dual_regime_router import DualRegimeRouter
 from strategy.passive_strategy import PassiveStrategy
@@ -156,6 +157,7 @@ class DualEngine:
         self._conflict_logged: dict[str, float] = {}  # symbol → last log ts (rate-limit spam)
         self._prev_regime:      str = ""
         self._feed_down:        str | None = None   # why the feed can't be traded on
+        self._carry_day:        int | None = None   # UTC day of the last carry rebalance
         self._api_down:         str | None = None   # monitoring/api_health.py problem
         self._active_idle_cycles: int = 0
         self.cycle = 0
@@ -385,6 +387,8 @@ class DualEngine:
             return
         locked = 0
         for pos in self.passive_portfolio.positions:
+            if pos.get("signal_mode") == "carry":
+                continue                          # exits only at a rebalance or its stop
             entry = pos["entry_price"]
             price = pos.get("current_price", entry)
             if pos["side"] == "LONG":
@@ -978,8 +982,9 @@ class DualEngine:
                 if position not in portfolio.positions:
                     continue
 
+                carry_pos = position.get("signal_mode") == "carry"
                 # Stale passive: open > 5 days and price moved < 1% from entry
-                if position.get("strategy") == "passive":
+                if position.get("strategy") == "passive" and not carry_pos:
                     age_hours = (clock.now() - position["opened_at"]) / 3600
                     if age_hours >= 120:
                         move_pct = abs(
@@ -990,8 +995,9 @@ class DualEngine:
                             self._close_position(portfolio, position, reason="STALE")
                             continue
 
-                # TradeManager: trailing stop + partial profit
-                action = self.trade_manager.tick(position)
+                # TradeManager: trailing stop + partial profit (not carry: it
+                # exits only at a rebalance or its stop, as researched)
+                action = {"action": "hold"} if carry_pos else self.trade_manager.tick(position)
                 if action["action"] == "close":
                     self._close_position(portfolio, position, reason=action.get("reason", "TRAIL"))
                     continue
@@ -1184,6 +1190,51 @@ class DualEngine:
             self._open_position(self.passive_portfolio, signal, "passive")
             if len(self.passive_portfolio.positions) >= PASSIVE_MAX_POSITIONS:
                 break
+
+    def _rebalance_carry(self, market_state: dict) -> None:
+        """The passive book under {"carry": 1} params (strategy/carry.py): on a
+        rebalance day, close positions that left the book, open the new ones.
+        Entries still pass the conflict check, DualRisk and _open_position's
+        live gate. ponytail: kept positions are not resized to equal weight
+        and drawdown/regime size factors are not applied (the research had neither)."""
+        pf = self.passive_portfolio
+        if not carry.due(self._carry_day, bool(pf.positions)):
+            return
+        if PASSIVE_PAUSE_FILE.exists():
+            if self._should_print_cycle():
+                self.log.info(f"[Carry] rebalance paused: {PASSIVE_PAUSE_FILE} exists")
+            return
+        self._carry_day = carry.today()
+        if MARKET == "spot":
+            self.log.warning("[Carry] needs shorts; spot cannot hold a carry book — no entries")
+            return
+        book = carry.targets(list(carry.UNIVERSE), self.market_state.market)
+        if not book:
+            self.log.warning("[Carry] too few coins with 7 days of funding — book kept as is")
+            return
+        for pos in list(pf.positions):
+            if book.get(pos["symbol"]) != pos["side"]:
+                self._close_position(pf, pos, reason="REBALANCE")
+        value = pf.equity / (2 * carry.K)
+        for symbol, side in book.items():
+            if pf.has_open_position(symbol):
+                continue
+            try:
+                px = float(self.broker.get_price(symbol))
+            except Exception as exc:
+                self.log.warning(f"[Carry] {symbol}: no price, skipped: {exc}")
+                continue
+            signal = {"symbol": symbol, "side": side, "entry_price": px, "confidence": 1.0,
+                      "stop_loss": round(px * (1 - carry.STOP if side == "LONG" else 1 + carry.STOP), 8),
+                      "take_profit": None, "max_hold_hours": 0, "signal_mode": "carry",
+                      "regime": market_state.get("regime")}
+            if self._check_strategy_conflict("passive", signal):
+                continue
+            decision = self.risk_manager.allow_passive(pf, signal, market_state, max_position_value=value)
+            if not decision["allow_trade"]:
+                continue
+            signal["max_position_value"] = decision.get("max_position_value", 0.0)
+            self._open_position(pf, signal, "passive")
 
     @staticmethod
     def _market_health_ok(market_state: dict) -> bool:
@@ -2611,11 +2662,14 @@ class DualEngine:
         # passive hold threshold (STALE check tightens automatically via
         # dd_factor = 0.5 already, so we only need mode restriction here).
         route = self._apply_drawdown_healing(route, dd_factor)
-        self._open_passive_trades(
-            passive_symbols, market_state,
-            passive_mode=route["passive_mode"],
-            size_mult=eff_mult,
-        )
+        if self.passive_strategy.carry:
+            self._rebalance_carry(market_state)
+        else:
+            self._open_passive_trades(
+                passive_symbols, market_state,
+                passive_mode=route["passive_mode"],
+                size_mult=eff_mult,
+            )
         positions_before = len(self.active_portfolio.positions)
         self._open_active_trades(
             active_symbols, market_state,

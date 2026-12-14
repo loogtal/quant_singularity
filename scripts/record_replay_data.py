@@ -91,7 +91,7 @@ def main() -> None:
             except Exception as e:
                 print(f"  {tf}: {e}")
         try:
-            funding[sym] = _funding(ex, sym, start_ms - 3 * TF_MS["1d"], now_ms)
+            funding[sym] = _funding(ex, sym, start_ms - 10 * TF_MS["1d"], now_ms)   # carry ranks 7 days
         except Exception as e:
             print(f"  funding: {e}")
     fg = _fear_greed((start_ms - WARMUP["1d"] * TF_MS["1d"]) // 1000)

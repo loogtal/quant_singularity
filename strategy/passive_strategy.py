@@ -201,6 +201,7 @@ class PassiveStrategy:
         self.max_hold_hours = PASSIVE_MAX_HOLD_HOURS
         self._ema_fast  = 50    # 1D trend EMA (evolved)
         self._ema_slow  = 200   # 1D trend EMA (evolved)
+        self.carry      = False # True: the engine runs strategy/carry.py instead
 
     # ── evolution hook ─────────────────────────────────────────────────────────
 
@@ -210,6 +211,7 @@ class PassiveStrategy:
         if "ema_fast"      in params: self._ema_fast     = int(params["ema_fast"])
         if "ema_slow"      in params: self._ema_slow     = int(params["ema_slow"])
         if "max_hold_days" in params: self.max_hold_hours = int(params["max_hold_days"]) * 24
+        if "carry"         in params: self.carry          = bool(params["carry"])
 
     # ── internal helpers ───────────────────────────────────────────────────────
 

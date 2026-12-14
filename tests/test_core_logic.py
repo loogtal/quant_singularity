@@ -881,6 +881,143 @@ def test_regime_shift_lock_does_not_stop_out_losing_passive_positions():
     assert all(DualEngine._should_close_position(eng, p) == (False, "") for p in winners)
 
 
+# ── funding carry (strategy/carry.py) ────────────────────────────────────────
+
+class _FundingFake:
+    """Settled funding: every symbol's fixed rate, 8h apart; THIN has only 10 settlements."""
+    def __init__(self, rates: dict, now_ms: int):
+        self.rates, self.now_ms = rates, now_ms
+
+    def fetch_funding_rate_history(self, symbol, since=None, limit=None, params=None):
+        return [{"timestamp": self.now_ms - k * 28_800_000, "fundingRate": self.rates[symbol]}
+                for k in range(10 if symbol == "THIN" else 21)]
+
+
+def _carry_engine(positions: list):
+    """Bare engine for DualEngine._rebalance_carry: real portfolio, recorded opens/closes."""
+    import logging
+    from types import SimpleNamespace
+
+    from portfolio.portfolio_engine import PortfolioEngine
+    pf = PortfolioEngine(700)
+    for p in positions:
+        pf.add_position(dict(p, strategy="passive", position_value=100.0, entry_price=100.0))
+    calls = []
+    eng = SimpleNamespace(
+        passive_portfolio=pf, _carry_day=None, log=logging.getLogger("test"), _should_print_cycle=lambda: False,
+        scanner=SimpleNamespace(_get_universe=lambda: list("ABCDE")),   # top-by-volume: not the carry universe
+        market_state=SimpleNamespace(market=SimpleNamespace(   # NEW: listed 30 days ago
+            get_ohlcv_df=lambda s, timeframe, limit: [0] * (30 if s == "NEW" else limit))),
+        broker=SimpleNamespace(get_price=lambda s: 100.0),
+        _check_strategy_conflict=lambda strategy, signal: False,
+        risk_manager=SimpleNamespace(allow_passive=lambda pf_, sig, ms, max_position_value: {
+            "allow_trade": True, "max_position_value": max_position_value}),
+        _open_position=lambda pf_, sig, strategy: calls.append(("open", sig["symbol"], sig["side"], sig)),
+        _close_position=lambda pf_, pos, reason: (calls.append(("close", pos["symbol"], pos["side"], reason)),
+                                                  pf_.positions.remove(pos)),
+    )
+    return eng, calls
+
+
+def test_carry_shorts_highest_funding_longs_lowest_and_rebalances_weekly():
+    """The carry book: short the 3 coins whose longs paid the most funding over
+    7 days, long the 3 lowest, skip new listings and coins without 7 days of
+    funding; on a rebalance day close what left the book or flipped side, keep
+    the rest, open the new ones with a 25% stop and no take-profit."""
+    import core.dual_engine as de
+    from core import clock
+    from data.binance_client import BinanceClient
+    from strategy import carry
+    t = 20440 * 86_400 + 600            # 00:10 UTC on a rebalance day (20440 % 7 == 0)
+    rates = {s: r * 1e-4 for s, r in zip("ABCDEFGH", (-3, -2, -1, 0, 1, 2, 3, 4))}
+    rates.update(NEW=9e-4, THIN=-9e-4)
+    saved_ex, saved_market, saved_pause = BinanceClient._exchange, de.MARKET, de.PASSIVE_PAUSE_FILE
+    saved_universe = carry.UNIVERSE
+    tmp = Path(tempfile.mkdtemp())
+    de.PASSIVE_PAUSE_FILE = tmp / "PAUSE_PASSIVE"
+    try:
+        assert len(saved_universe) == 29 and "IOST/USDT:USDT" in saved_universe
+        carry.UNIVERSE = tuple(rates)       # the fixed research list, not the scanner's
+        clock.freeze(t)
+        BinanceClient._exchange = _FundingFake(rates, t * 1000)
+        assert carry.targets(list(rates), _carry_engine([])[0].market_state.market) == {
+            "A": "LONG", "B": "LONG", "C": "LONG", "F": "SHORT", "G": "SHORT", "H": "SHORT"}
+
+        held = [{"symbol": "H", "side": "SHORT"}, {"symbol": "D", "side": "LONG"}, {"symbol": "G", "side": "LONG"}]
+        eng, calls = _carry_engine(held)
+        eng._carry_day = 20433              # last week's rebalance
+        de.DualEngine._rebalance_carry(eng, {"regime": "bear"})
+        assert [c[1:] for c in calls if c[0] == "close"] == [("D", "LONG", "REBALANCE"), ("G", "LONG", "REBALANCE")]
+        opened = {c[1]: c[3] for c in calls if c[0] == "open"}
+        assert {s: o["side"] for s, o in opened.items()} == {
+            "A": "LONG", "B": "LONG", "C": "LONG", "F": "SHORT", "G": "SHORT"}, opened   # H kept
+        assert opened["A"]["stop_loss"] == 75.0 and opened["F"]["stop_loss"] == 125.0
+        assert all(o["take_profit"] is None and o["signal_mode"] == "carry" and o["max_hold_hours"] == 0
+                   for o in opened.values())
+
+        n = len(calls)
+        de.DualEngine._rebalance_carry(eng, {})          # same day: done
+        clock.freeze(t + 86_400)
+        de.DualEngine._rebalance_carry(eng, {})          # not a rebalance day, book held
+        assert len(calls) == n
+
+        de.PASSIVE_PAUSE_FILE.write_text("paused")       # a human pause holds the book
+        eng, calls = _carry_engine([])
+        de.DualEngine._rebalance_carry(eng, {})
+        assert not calls and eng._carry_day is None
+        de.PASSIVE_PAUSE_FILE.unlink()
+
+        de.MARKET = "spot"                               # no shorts: no carry book at all
+        de.DualEngine._rebalance_carry(eng, {})
+        assert not calls
+    finally:
+        clock.freeze(None)
+        BinanceClient._exchange, de.MARKET, de.PASSIVE_PAUSE_FILE = saved_ex, saved_market, saved_pause
+        carry.UNIVERSE = saved_universe
+
+
+def test_carry_positions_exit_only_at_their_stop_or_a_rebalance():
+    """Trend exits (STALE after 5 days, trailing, partial TP, regime-shift
+    breakeven lock) would cut the carry book short of what was researched;
+    its disaster stop still closes it."""
+    import logging
+    from types import SimpleNamespace
+
+    from core import clock
+    from core.dual_engine import DualEngine
+    now = clock.now()
+
+    def pos(side, current, mode="carry"):
+        return {"symbol": f"{side}{current}{mode}", "side": side, "strategy": "passive", "signal_mode": mode,
+                "entry_price": 100.0, "current_price": current, "opened_at": now - 6 * 86_400,
+                "stop_loss": 75.0 if side == "LONG" else 125.0, "take_profit": None, "max_hold_hours": 0}
+
+    flat, winner, stopped = pos("LONG", 100.5), pos("SHORT", 90.0), pos("SHORT", 126.0)
+    trend = pos("LONG", 100.5, mode="")
+    closed = []
+
+    class _TM:
+        def tick(self, p):
+            assert p["signal_mode"] != "carry", "carry must not be trailed"
+            return {"action": "hold"}
+
+    eng = SimpleNamespace(passive_portfolio=SimpleNamespace(positions=[flat, winner, stopped, trend]),
+                          active_portfolio=SimpleNamespace(positions=[]), log=logging.getLogger("test"),
+                          trade_manager=_TM(), _update_position_price=lambda pf, p: None,
+                          active_strategy=SimpleNamespace(trading_window_has_closed=lambda: False))
+    eng._should_close_position = lambda p: DualEngine._should_close_position(eng, p)
+
+    def _close(pf, p, reason):
+        closed.append((p["symbol"], reason))
+        pf.positions.remove(p)
+    eng._close_position = _close
+
+    DualEngine._handle_regime_shift(eng, "sideways", "bear")
+    assert winner["stop_loss"] == 125.0, "regime lock must leave carry stops alone"
+    DualEngine._manage_open_positions(eng)
+    assert closed == [(stopped["symbol"], "STOP_LOSS"), (trend["symbol"], "STALE")], closed
+
+
 # ── exchange reconciliation + latched halt ───────────────────────────────────
 
 class _ReconExchange:
@@ -1764,7 +1901,7 @@ def test_engine_replay_is_isolated_offline_and_deterministic():
         pass
 
 
-def _replay_restored_btc_long(funding_rate=None) -> dict:
+def _replay_restored_btc_long(funding_rate=None, dip=True) -> dict:
     """Replay 6h of the synthetic recording with a passive BTC LONG restored from
     state (opened 24h before the start, stop 10% below) and one 1m dip to -15%
     at start+5m that recovers inside its 15m bar. funding_rate: every settled
@@ -1786,7 +1923,7 @@ bars = ds["ohlcv"][(sym, "15m")]
 px = next(b[4] for b in bars if b[0] + 900_000 == start)
 one = [[o + k * 60_000, c, c, c, c, v / 15] for o, _, _, _, c, v in bars for k in range(15)]
 for b in one:
-    if b[0] == start + 4 * 60_000:   # one 1m bar, closed at start+5m, far below the stop
+    if {dip!r} and b[0] == start + 4 * 60_000:   # one 1m bar, closed at start+5m, far below the stop
         b[3] = b[4] = px * 0.85
 ds["ohlcv"][(sym, "1m")] = one
 if rate is not None:
@@ -1810,6 +1947,13 @@ def test_engine_replay_stops_on_a_wick_inside_a_15m_bar():
     stops = [t for t in out["trades"] if t["reason"] == "STOP_LOSS" and t["side"] == "LONG"]
     assert stops, out["trades"]
     assert abs(stops[0]["exit_price"] / (out["px"] * 0.85) - 1) < 0.01, stops[0]
+
+
+def test_engine_replay_counts_positions_still_open_at_the_window_end():
+    """The gate dropped positions still open when a window ended, so a book held
+    across windows (the carry book) was judged on a fraction of its P&L."""
+    out = _replay_restored_btc_long(dip=False)
+    assert [t["reason"] for t in out["trades"]] == ["WINDOW_END"], out["trades"]
 
 
 def test_paper_close_charges_funding_settled_while_open():

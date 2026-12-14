@@ -116,6 +116,13 @@ def replay(dataset: dict, days: float | None = None, step_min: int = 15,
                               exc_info=True)
         t += step
 
+    # Close what is still open at the window's end, so its P&L (with fees and
+    # funding) counts like any other trade's instead of vanishing.
+    clock.freeze(end / 1000)
+    for pf in (eng.passive_portfolio, eng.active_portfolio):
+        for p in list(pf.positions):
+            eng._close_position(pf, p, reason="WINDOW_END")
+
     trades = []
     db = STORAGE_DIR / "trades.db"
     if db.exists():

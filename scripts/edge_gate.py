@@ -117,7 +117,7 @@ def gate_engine(datasets: list, params: dict | None = None, jobs: int = 2) -> di
     recorded window (backtest/engine_replay.py; one window per dataset).
     Window return = that strategy/mode's closed-trade P&L (net of fees, slippage,
     funding) over its engine's starting capital; DD = worst drop of that P&L.
-    ponytail: positions still open at a window's end are not counted."""
+    Positions still open at a window's end are closed there (WINDOW_END)."""
     import json
     import subprocess
     import tempfile
