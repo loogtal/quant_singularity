@@ -1036,6 +1036,18 @@ class DualEngine:
                 if self._should_print_cycle():
                     self.log.info(f"[EdgeGate] live entry skipped: {signal['symbol']} — {blocked}")
                 return False
+        # Signals price off the last CLOSED bar (up to one bar old; passive 4h).
+        # Keep the strategy's TP/SL distances but measure them from the price
+        # we trade at, so a stop is never on the wrong side of the market.
+        try:
+            px, ref = float(self.broker.get_price(signal["symbol"])), float(signal["entry_price"])
+            if px > 0 and ref > 0:
+                for k in ("stop_loss", "take_profit"):
+                    if signal.get(k):
+                        signal[k] = round(signal[k] * px / ref, 8)
+                signal["entry_price"] = px
+        except Exception as exc:
+            self.log.warning(f"[Entry] {signal['symbol']}: no live price, levels from the signal bar: {exc}")
         price = signal["entry_price"]
         size  = self._build_position_size(
             portfolio, signal.get("max_position_value", 0.0), price

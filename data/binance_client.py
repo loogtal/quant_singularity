@@ -78,7 +78,13 @@ class BinanceClient:
         ex = BinanceClient._exchange
         if ex:
             try:
-                return ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                # Closed bars only, as replays see them (data/pit_exchange.py):
+                # Binance also returns the bar still forming, whose close moves
+                # every cycle. Stops still use the live ticker price.
+                bars = ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit + 1)
+                tf_ms = ccxt.Exchange.parse_timeframe(timeframe) * 1000
+                now_ms = clock.now() * 1000
+                return [b for b in bars if b[0] + tf_ms <= now_ms][-limit:]
             except Exception:
                 pass
         raise ConnectionError(f"No OHLCV for {symbol}")

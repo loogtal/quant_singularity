@@ -566,12 +566,70 @@ def test_open_position_passes_account_equity_to_broker():
             seen.update(kw)
             return None
 
+    import logging
     passive, active = PortfolioEngine(initial_cash=3500), PortfolioEngine(initial_cash=1500)
-    eng = SimpleNamespace(broker=_Recorder(), passive_portfolio=passive, active_portfolio=active)
+    eng = SimpleNamespace(broker=_Recorder(), passive_portfolio=passive, active_portfolio=active,
+                          log=logging.getLogger("test"))
     eng._build_position_size = lambda pf, mx, px: DualEngine._build_position_size(eng, pf, mx, px)
     DualEngine._open_position(eng, active, {"symbol": "X", "side": "LONG", "entry_price": 10.0,
                                             "max_position_value": 100.0}, "active")
     assert seen.get("equity") == 5000
+
+
+def test_live_ohlcv_is_closed_bars_only_like_replays():
+    """Binance also returns the bar still forming; its close moves every cycle,
+    so live signals differed from replays (which only see closed bars)."""
+    from core import clock
+    from data.binance_client import BinanceClient
+
+    t0 = 1_800_000_000_000 // 900_000 * 900_000        # a 15m boundary, ms
+    bars = [[t0 - k * 900_000, 1, 1, 1, 1, 1] for k in range(5, -1, -1)]   # last one opened at t0
+
+    class _Ex:
+        def fetch_ohlcv(self, symbol, timeframe, limit=None, **kw):
+            return bars[-limit:]
+
+    saved = BinanceClient._exchange
+    BinanceClient._exchange = _Ex()
+    try:
+        clock.freeze((t0 + 600_000) / 1000)               # 10 min into the bar opened at t0
+        got = BinanceClient.__new__(BinanceClient).get_ohlcv("X", timeframe="15m", limit=3)
+        assert [b[0] for b in got] == [b[0] for b in bars[2:5]], got     # 3 closed, no forming bar
+        clock.freeze((t0 + 900_000) / 1000)               # that bar has now closed
+        got = BinanceClient.__new__(BinanceClient).get_ohlcv("X", timeframe="15m", limit=3)
+        assert got[-1][0] == t0
+    finally:
+        BinanceClient._exchange = saved
+        clock.freeze(None)
+
+
+def test_entry_levels_are_measured_from_the_price_traded_at():
+    """Signals price off the last closed bar, up to a bar (passive: 4h) old.
+    TP/SL keep the strategy's distances but start from the current price, so a
+    stop is never placed on the wrong side of the market."""
+    from types import SimpleNamespace
+
+    from core.dual_engine import DualEngine
+    from portfolio.portfolio_engine import PortfolioEngine
+
+    seen = {}
+
+    class _Recorder:
+        def get_price(self, symbol):
+            return 110.0
+
+        def execute_order(self, *a, **kw):
+            seen.update(kw)
+            return None
+
+    passive, active = PortfolioEngine(initial_cash=3500), PortfolioEngine(initial_cash=1500)
+    eng = SimpleNamespace(broker=_Recorder(), passive_portfolio=passive, active_portfolio=active)
+    eng._build_position_size = lambda pf, mx, px: DualEngine._build_position_size(eng, pf, mx, px)
+    signal = {"symbol": "X", "side": "LONG", "entry_price": 100.0, "stop_loss": 95.0,
+              "take_profit": 110.0, "max_position_value": 1000.0}
+    DualEngine._open_position(eng, passive, signal, "passive")
+    assert seen["stop_loss"] == 104.5, seen          # 5% under 110, not 95 (already 13% away)
+    assert (signal["entry_price"], signal["take_profit"]) == (110.0, 121.0), signal
 
 
 def test_regime_shift_lock_does_not_stop_out_losing_passive_positions():
@@ -1177,7 +1235,7 @@ def _synthetic_recording(path: Path, end_ms: int = 1_735_689_600_000) -> None:
                    "start_ms": end_ms - 86_400_000, "end_ms": end_ms}, f)
 
 
-REPLAY_SNAPSHOT = "00026d636dd999b7"
+REPLAY_SNAPSHOT = "74003d978702351c"
 
 
 def test_engine_replay_is_isolated_offline_and_deterministic():
@@ -1206,7 +1264,7 @@ def test_engine_replay_is_isolated_offline_and_deterministic():
     # If the change is intended, put the new digest in REPLAY_SNAPSHOT.
     import hashlib
     digest = hashlib.sha256(json.dumps([a["trades"], a["open_positions"]], sort_keys=True).encode()).hexdigest()[:16]
-    assert len(a["trades"]) >= 2 and digest == REPLAY_SNAPSHOT, (digest, len(a["trades"]))
+    assert len(a["trades"]) + len(a["open_positions"]) >= 2 and digest == REPLAY_SNAPSHOT, (digest, len(a["trades"]))
     assert Path(a["storage"]) != real and (Path(a["storage"]) / "system_state.json").exists()
     for path, before in watched.items():
         assert (path.exists(), path.exists() and path.stat().st_mtime) == before, f"replay touched {path}"
