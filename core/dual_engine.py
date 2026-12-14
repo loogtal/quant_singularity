@@ -370,21 +370,24 @@ class DualEngine:
         return clock.now() < self._cooldowns.get(f"{strategy}:{symbol}", 0.0)
 
     def _handle_regime_shift(self, old_regime: str, new_regime: str) -> None:
-        """On shift to volatile/bear: breakeven-lock all open passive positions."""
+        """On shift to volatile/bear: breakeven-lock passive positions in profit.
+        A position still under the lock price keeps its own stop; locking it
+        would put the stop past the price and close it at once."""
         if new_regime not in {"volatile", "bear"} or old_regime == new_regime:
             return
         locked = 0
         for pos in self.passive_portfolio.positions:
             entry = pos["entry_price"]
+            price = pos.get("current_price", entry)
             if pos["side"] == "LONG":
                 new_sl = round(entry * 1.0005, 6)
-                if (pos.get("stop_loss") or 0.0) < new_sl:
+                if price > new_sl and (pos.get("stop_loss") or 0.0) < new_sl:
                     pos["stop_loss"]       = new_sl
                     pos["trailing_active"] = True
                     locked += 1
             else:
                 new_sl = round(entry * 0.9995, 6)
-                if (pos.get("stop_loss") or float("inf")) > new_sl:
+                if price < new_sl and (pos.get("stop_loss") or float("inf")) > new_sl:
                     pos["stop_loss"]       = new_sl
                     pos["trailing_active"] = True
                     locked += 1

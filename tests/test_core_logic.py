@@ -560,6 +560,33 @@ def test_open_position_passes_account_equity_to_broker():
     assert seen.get("equity") == 5000
 
 
+def test_regime_shift_lock_does_not_stop_out_losing_passive_positions():
+    """The breakeven lock moved every passive stop to entry ±0.05%, even on
+    positions already under water, so the next check closed them as STOP_LOSS."""
+    import logging
+    from types import SimpleNamespace
+
+    from core import clock
+    from core.dual_engine import DualEngine
+
+    def pos(side, current):
+        return {"symbol": "X", "side": side, "strategy": "passive", "entry_price": 100.0,
+                "current_price": current, "opened_at": clock.now(),
+                "stop_loss": 95.0 if side == "LONG" else 105.0}
+
+    losers = [pos("LONG", 99.0), pos("SHORT", 101.0)]
+    winners = [pos("LONG", 103.0), pos("SHORT", 97.0)]
+    eng = SimpleNamespace(passive_portfolio=SimpleNamespace(positions=losers + winners),
+                          log=logging.getLogger("test"))
+    DualEngine._handle_regime_shift(eng, "sideways", "bear")
+
+    for p in losers:   # original stop kept, still open
+        assert p["stop_loss"] in (95.0, 105.0), p
+        assert DualEngine._should_close_position(eng, p) == (False, ""), p
+    assert winners[0]["stop_loss"] == 100.05 and winners[1]["stop_loss"] == 99.95
+    assert all(DualEngine._should_close_position(eng, p) == (False, "") for p in winners)
+
+
 # ── exchange reconciliation + latched halt ───────────────────────────────────
 
 class _ReconExchange:
