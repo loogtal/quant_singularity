@@ -576,6 +576,32 @@ def test_open_position_passes_account_equity_to_broker():
     assert seen.get("equity") == 5000
 
 
+def test_pause_file_stops_new_passive_entries_only():
+    """Passive lost 96% of the 4-window replay loss with no gross edge; a human
+    can pause its entries in paper with storage/PAUSE_PASSIVE. Replays run on a
+    temp storage dir, so the edge gate still tests passive."""
+    import logging
+    from types import SimpleNamespace
+
+    import core.dual_engine as de
+    tmp = Path(tempfile.mkdtemp())
+    saved = de.PASSIVE_PAUSE_FILE
+    de.PASSIVE_PAUSE_FILE = tmp / "PAUSE_PASSIVE"
+    # Bare engine: any step past the entry guards raises AttributeError.
+    eng = SimpleNamespace(passive_portfolio=SimpleNamespace(positions=[]), log=logging.getLogger("test"),
+                          _should_print_cycle=lambda: False)
+    try:
+        try:
+            de.DualEngine._open_passive_trades(eng, ["BTC/USDT:USDT"], {}, "auto")
+            raise AssertionError("without the pause file the entry scan must run")
+        except AttributeError:
+            pass
+        de.PASSIVE_PAUSE_FILE.write_text("passive has no edge (4-window gate)")
+        de.DualEngine._open_passive_trades(eng, ["BTC/USDT:USDT"], {}, "auto")   # returns before scanning
+    finally:
+        de.PASSIVE_PAUSE_FILE = saved
+
+
 def test_live_ohlcv_is_closed_bars_only_like_replays():
     """Binance also returns the bar still forming; its close moves every cycle,
     so live signals differed from replays (which only see closed bars)."""

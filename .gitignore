@@ -42,3 +42,4 @@ storage/*.lock
 storage/positioning/
 storage/replay/
 storage/HALT
+storage/PAUSE_PASSIVE

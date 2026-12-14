@@ -16,7 +16,7 @@ from config.dual_settings import (
     PASSIVE_LEVERAGE,
     PASSIVE_MAX_POSITIONS,
 )
-from config.settings import DASHBOARD_ENABLED, LIVE_MODE, LOOP_DELAY_SECONDS, _env_float
+from config.settings import DASHBOARD_ENABLED, LIVE_MODE, LOOP_DELAY_SECONDS, STORAGE_DIR, _env_float
 from core.broker import create_broker
 from core.logger import get_logger
 from core.state_manager import StateManager
@@ -59,6 +59,9 @@ from risk.dual_risk import halt_reason, latch_halt
 
 
 CYCLE_PRINT_INTERVAL = 20
+# A human creates this to stop NEW passive entries (open ones keep their stops);
+# delete it to resume. Replays use a temp storage dir, so they still test passive.
+PASSIVE_PAUSE_FILE = STORAGE_DIR / "PAUSE_PASSIVE"
 
 
 class DualEngine:
@@ -1090,6 +1093,10 @@ class DualEngine:
         passive_mode: str = "auto",
         size_mult: float = 1.0,
     ) -> None:
+        if PASSIVE_PAUSE_FILE.exists():
+            if self._should_print_cycle():
+                self.log.info(f"[Passive] new entries paused: {PASSIVE_PAUSE_FILE} exists")
+            return
         if len(self.passive_portfolio.positions) >= PASSIVE_MAX_POSITIONS:
             return
         if passive_mode == "skip":
