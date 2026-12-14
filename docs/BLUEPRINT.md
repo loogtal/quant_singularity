@@ -168,9 +168,9 @@ Order = `{id, client_id, symbol, side, amount, filled, average, status}`
 | **T3** ✅ โค้ด (เสร็จ: ✅ `QS_MARKET=futures\|spot` · ✅ `exchange/binance_spot.py` ตอบ ccxt call ชุดเดิมของ LiveBroker/reconcile/watchdog ด้วยบัญชี spot: ปฏิเสธ short, `filled` หักค่าธรรมเนียมที่เป็นเหรียญ, stop = STOP_LOSS ที่ล็อกเหรียญ จึงยกเลิกก่อนขายแล้ววางคืนบนส่วนที่ยังถือ (close ล้ม = stop กลับมา), position = ยอดเหรียญปัดลง lot step, equity = USDT + มูลค่าเหรียญ · ✅ spot ใน engine: long-only ทั้ง paper/live, ค่าธรรมเนียม 0.1%/ขา, ไม่มี funding, leverage 1 · ✅ approve บันทึกตลาดที่ใช้ตัดสิน และ live ปฏิเสธ GO ที่ตัดสินบนอีกตลาด · ✅ golive_check ตรวจว่าบัญชี spot ไม่มีเหรียญค้าง · ⬜ รัน `scripts/spot_testnet_smoke.py` ด้วย Spot testnet key — ต้องใช้ key ของคุณ) | ExchangeAdapter + Binance Spot | fake-exchange tests ผ่าน และรันบน Spot testnet ได้ |
 | **T4** ✅ (เสร็จ: ✅ `execution/order_ledger.py` เขียนแถว `intent` ลง `storage/orders.db` ก่อนส่งทุกออเดอร์ (entry, exit, maker, stop) แล้วบันทึกผล · ✅ แถวที่ยังไม่จบ (crash, timeout ที่อ่านผลไม่ได้) ถูก settle กับ exchange ด้วย client id ก่อนเปิดไม้ใหม่ทุกรอบ: ออเดอร์ที่ยังค้างบน book ถูกยกเลิก, อ่าน exchange ไม่ได้ = ไม่เปิดไม้ใหม่, settle แล้ว reconcile ทันที · ✅ stop และ flatten ของ watchdog มี `qs-` client id แล้ว · ponytail: ไม่ adopt ไม้ที่ fill แต่ไม่อยู่ในบัญชี, reconcile latch HALT ให้คนตัดสิน) | **Order lifecycle + crash recovery** (ตาราง `orders`) | fake ที่ kill ระหว่างส่งกับ fill พอ restart แล้วไม่ส่งซ้ำ |
 | **T5** ✅ (เสร็จ: ✅ `monitoring/api_health.py` เก็บผลและเวลาของ market-data call 200 ครั้งล่าสุด (fetch_ticker/fetch_ohlcv) · ✅ error rate > 20% หรือ p95 > 3 วินาที (ขั้นต่ำ 20 call): alert critical ไป Telegram ครั้งเดียวและแจ้งตอนกลับมา · ✅ `/api/status` มี `monitoring.feed` (ok หรือเหตุที่ feed ค้าง/เสีย) และ `monitoring.api` (calls, error_rate, p50/p95/max ms) · ponytail: ไม่วัด order call (อยู่ใน order ledger แล้ว), API alert ไม่หยุดการเข้าไม้ (feed check หยุดอยู่แล้ว), ยังไม่มี hysteresis) | **Monitoring**: feed staleness, API error rate, latency ใน `/api/status` และ Telegram | alert ยิงจริงในเทสต์ด้วย notifier ปลอม |
-| T6 | **Research agent (LLM)**: อ่าน trade memory + backtest แล้วออก candidate version พร้อมเหตุผลและ prompt version | เทสต์ import graph: ห้าม import `execution/` |
+| **T6** ✅ (เสร็จ: ✅ `python -m self_evolve.research_agent active|passive [--backtest <engine_replay --out>.json ...]` ส่งสรุป paper trade (ราย mode/regime/exit), ผล engine replay ราย window และเวอร์ชันเก่าพร้อมผล gate ให้ Claude (`claude-opus-5-5`, JSON schema) · ✅ ผลถูกตรวจ R:R/bounds แล้วบันทึกเป็น candidate ผ่าน `strategy_versions.propose` (source `llm:research-v1`, เก็บ rationale, prompt version, model) ไม่เคย approve เอง · ✅ เทสต์ import graph: import ทุกโมดูลใน `meta/` และ `self_evolve/` แล้วไม่มี `execution.*` · ponytail: request เดียว ไม่มี tool loop, ไม่อ่าน memory.json, ต้องมี `ANTHROPIC_API_KEY` ใน Keychain) | **Research agent (LLM)**: อ่าน trade memory + backtest แล้วออก candidate version พร้อมเหตุผลและ prompt version | เทสต์ import graph: ห้าม import `execution/` |
 | T7 | **Paper validation**: รัน paper ต่อเนื่อง ≥30 วันด้วยเวอร์ชันที่อนุมัติและได้ GO | expectancy จริงอยู่ในช่วงของ backtest, ไม่มี reconcile mismatch, ไม่มี error ที่ไม่ได้จัดการ |
-| T8 | **Host**: ย้ายไป VPS ที่เปิดตลอด (systemd + secret store ของเครื่อง) | รันต่อเนื่องได้ 7 วันโดยไม่ต้องมีคนแตะ |
+| **T8** ✅ โค้ด (เสร็จ: ✅ `deploy/quant-singularity@.service` unit เดียวสำหรับ bot/watchdog/watch_alert/collector (`Restart=always`, SIGTERM ก่อน kill) · ✅ secret บน Linux อยู่ใน systemd credential store (`systemd-creds encrypt` → `/etc/credstore.encrypted/qs.<NAME>`, `ImportCredential=qs.*`) และ `config/settings.py` อ่านจาก `$CREDENTIALS_DIRECTORY` · ✅ `QS_HEARTBEAT_URL` นับเป็น secret แล้ว (ย้ายออกจาก plist ได้) · ⬜ เช่า VPS แล้วรันตามคอมเมนต์ในไฟล์ unit จากนั้นรอ 7 วัน — ต้องเป็นคุณ · ponytail: ยังไม่ใส่ sandboxing ของ systemd (ProtectSystem ฯลฯ) เพราะทดสอบบนเครื่องนี้ไม่ได้) | **Host**: ย้ายไป VPS ที่เปิดตลอด (systemd + secret store ของเครื่อง) | รันต่อเนื่องได้ 7 วันโดยไม่ต้องมีคนแตะ |
 
 ---
 
@@ -191,9 +191,9 @@ Order = `{id, client_id, symbol, side, amount, filled, average, status}`
 
 | Phase | สถานะ |
 |---|---|
-| 1 Foundation | ส่วนใหญ่มีแล้ว เหลือ T2 |
-| 2 Intelligence | rule-based มีแล้ว ส่วน LLM agents ทำใน T6 หลังมี edge |
-| 3 Portfolio & Backtesting | **T1 คืองานถัดไป** |
-| 4 Execution | Futures เสร็จ เหลือ T3/T4 |
+| 1 Foundation | เสร็จ (T2 data validation) |
+| 2 Intelligence | rule-based มีแล้ว, research agent (LLM, เสนอได้อย่างเดียว) เสร็จใน T6 |
+| 3 Portfolio & Backtesting | engine replay + edge gate เสร็จ (T1) แต่ยังไม่มี strategy ที่ได้ GO |
+| 4 Execution | Futures + Spot long-only + order ledger เสร็จ (T3/T4); รอรัน Spot testnet smoke |
 | 5 Self-Improvement | versioning เสร็จ ส่วน reflection/memory ทำทีหลัง |
-| 6 Production | monitoring T5, host T8, เกณฑ์ live ตามข้อ 7 |
+| 6 Production | monitoring เสร็จ (T5), host พร้อมแต่ยังไม่มี VPS (T8), live รอเกณฑ์ข้อ 7 |

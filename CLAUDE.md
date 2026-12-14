@@ -13,7 +13,7 @@ The plan and task list are in docs/BLUEPRINT.md §6. Python: `.venv/bin/python`.
 5. **Orders are idempotent.** Every order carries a `qs-<uuid>` client id. On a timeout, look the order up before resending; never resend blind.
    Write it to `execution/order_ledger.py` as `intent` before sending; in-flight rows are settled with the exchange before any new entry.
 6. **Close before cancelling the stop.** If a close fails, keep the position and its stop on the books.
-7. **Secrets live in the macOS Keychain** (service `quant_singularity`), loaded by `config/settings.py`. Never put a secret in code, logs, tests, commits or prompts. Never print `.env` values.
+7. **Secrets live in the macOS Keychain** (service `quant_singularity`), or on a Linux host in systemd's credential store (`qs.<NAME>`, see `deploy/quant-singularity@.service`), loaded by `config/settings.py`. Never put a secret in code, logs, tests, commits or prompts. Never print `.env` values.
 8. **Backtests must not see the future.** Data goes through `PointInTimeMarket`, and fees, slippage and funding are always charged.
    Trading code reads time only through `core.clock` (`now()`/`utcnow()`), never `time.time()` or `datetime.now()`. Only replays call `clock.freeze()`, never the bot process. Replays reach market data only through `data/pit_exchange.py`, which shows a bar only after it has closed (`open + timeframe <= now`). Live sees the same: `BinanceClient.get_ohlcv` drops the forming bar, and entries measure TP/SL from the current price.
 9. **Paper is the default.** Never set `QS_LIVE_MODE=true`, place real orders, or use mainnet keys in tests.

@@ -1,0 +1,43 @@
+# Quant Singularity on a Linux host (BLUEPRINT T8). One template unit; the
+# instance name is the script path with "/" written as "-" (%I undoes it):
+#   quant-singularity@main                            the bot (main.py)
+#   quant-singularity@scripts-watchdog                independent kill switch
+#   quant-singularity@scripts-watch_alert             heartbeat / stale-bot alerts
+#   quant-singularity@scripts-collect_microstructure  market data collector
+#
+# Setup, as root (Ubuntu 24.04 or another systemd with ImportCredential=):
+#   useradd --system --create-home qs
+#   git clone <repo> /opt/quant_singularity && chown -R qs: /opt/quant_singularity
+#   sudo -u qs python3.11 -m venv /opt/quant_singularity/.venv
+#   sudo -u qs /opt/quant_singularity/.venv/bin/pip install -r /opt/quant_singularity/requirements.txt
+#   copy storage/ from the old host while the old bot is stopped (trades.db, orders.db,
+#     strategy_versions.json, HALT if present: a halt must survive the move)
+#   secrets, one per name in config/settings.py SECRET_KEYS, never in .env:
+#     mkdir -p /etc/credstore.encrypted
+#     systemd-creds encrypt --name=qs.TELEGRAM_BOT_TOKEN - /etc/credstore.encrypted/qs.TELEGRAM_BOT_TOKEN
+#     (type the value, then Ctrl-D; repeat for each secret you use)
+#   cp deploy/quant-singularity@.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now quant-singularity@main quant-singularity@scripts-watchdog \
+#     quant-singularity@scripts-watch_alert quant-singularity@scripts-collect_microstructure
+#   journalctl -u 'quant-singularity@*' -f
+# Restart the bot: systemctl restart quant-singularity@main (sends SIGTERM first).
+
+[Unit]
+Description=Quant Singularity %I
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=qs
+WorkingDirectory=/opt/quant_singularity
+ExecStart=/opt/quant_singularity/.venv/bin/python /opt/quant_singularity/%I.py
+Environment=PYTHONUNBUFFERED=1
+# config/settings.py reads qs.<NAME> from $CREDENTIALS_DIRECTORY; a missing one is fine.
+ImportCredential=qs.*
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

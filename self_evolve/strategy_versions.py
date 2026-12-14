@@ -51,8 +51,9 @@ def _save(reg: dict) -> None:
     os.replace(tmp, VERSIONS_FILE)          # atomic: never a half-written registry
 
 
-def propose(strategy: str, params: dict, source: str) -> str:
-    """Record a parameter set as a candidate; returns its id (same params → same id)."""
+def propose(strategy: str, params: dict, source: str, note: dict | None = None) -> str:
+    """Record a parameter set as a candidate; returns its id (same params → same id).
+    note: why it was proposed (research_agent: rationale, prompt version, model)."""
     reg = _load()
     clean = {k: v for k, v in params.items() if k not in _META}
     for v in reg["versions"]:
@@ -62,6 +63,7 @@ def propose(strategy: str, params: dict, source: str) -> str:
     reg["versions"].append({
         "id": vid, "strategy": strategy, "params": clean, "source": source,
         "backtest_sharpe": params.get("sharpe"), "created_at": _now(),
+        **({"note": note} if note else {}),
     })
     _save(reg)
     return vid

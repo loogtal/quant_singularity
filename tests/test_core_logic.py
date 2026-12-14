@@ -1877,6 +1877,113 @@ def test_engine_gate_judges_each_mode_over_windows_and_fails_closed():
     assert _engine_verdicts(windows, cap)["passive"]["go"] is False          # replay error: fail closed
 
 
+# ── research agent (T6) ──────────────────────────────────────────────────────
+
+class _FakeClaude:
+    """Stands in for anthropic.Anthropic(): returns one canned JSON answer."""
+
+    def __init__(self, answer: dict, stop_reason: str = "end_turn"):
+        import json
+        from types import SimpleNamespace
+        self.requests = []
+
+        def create(**kw):
+            self.requests.append(kw)
+            return SimpleNamespace(stop_reason=stop_reason, stop_details=None,
+                                   content=[SimpleNamespace(type="text", text=json.dumps(answer))])
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+
+def _trades_db(path):
+    import sqlite3
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE trades (id INTEGER PRIMARY KEY, timestamp TEXT, symbol TEXT, side TEXT, "
+              "entry_price REAL, exit_price REAL, qty REAL, pnl REAL, strategy TEXT, regime TEXT, "
+              "signal_mode TEXT, confidence REAL, reason TEXT)")
+    rows = [("active", "momentum", -2.0, "STOP_LOSS")] * 3 + [("active", "mean_reversion", 1.5, "TAKE_PROFIT")]
+    c.executemany("INSERT INTO trades (timestamp, symbol, pnl, strategy, signal_mode, reason, regime) "
+                  "VALUES ('2026-12-01T00:00:00', 'BTC/USDT:USDT', ?, ?, ?, ?, 'sideways')",
+                  [(p, s, m, r) for s, m, p, r in rows])
+    c.commit()
+    c.close()
+
+
+def test_research_agent_records_a_candidate_with_rationale_never_approves():
+    import json
+
+    from self_evolve import research_agent
+    with _temp_versions() as sv, tempfile.TemporaryDirectory() as d:
+        db = Path(d) / "trades.db"
+        _trades_db(db)
+        replay = Path(d) / "w1.json"   # backtest/engine_replay.py --out
+        replay.write_text(json.dumps({"errors": 0, "trades": [
+            {"strategy": "active", "signal_mode": "momentum", "pnl": -1.0}]}))
+        params = {"take_profit": 0.02, "stop_loss": 0.007, "ema_fast": 8, "ema_slow": 26}
+        claude = _FakeClaude({"params": params, "rationale": "momentum loses after fees; widen EMAs"})
+        vid = research_agent.research("active", client=claude, db=db, backtests=[replay])
+
+        reg = json.loads(sv.VERSIONS_FILE.read_text())
+        v = next(v for v in reg["versions"] if v["id"] == vid)
+        assert v["params"] == params and v["source"] == f"llm:{research_agent.PROMPT_VERSION}", v
+        assert v["note"]["rationale"].startswith("momentum") and v["note"]["model"], v
+        assert reg["live"]["active"] is None and not reg["approvals"], "an LLM never approves"
+        prompt = claude.requests[0]["messages"][0]["content"]
+        assert "momentum" in prompt and "mean_reversion" in prompt and "engine replay" in prompt, prompt
+
+        bad = _FakeClaude({"params": {**params, "take_profit": 0.01}, "rationale": "x"})   # R:R 1.4
+        try:
+            research_agent.research("active", client=bad, db=db)
+            raise AssertionError("an out-of-criteria proposal must not be recorded")
+        except ValueError as exc:
+            assert "R:R" in str(exc), exc
+        refused = _FakeClaude({}, stop_reason="refusal")
+        try:
+            research_agent.research("active", client=refused, db=db)
+            raise AssertionError("a refusal must not be recorded")
+        except ValueError:
+            pass
+        assert len(json.loads(sv.VERSIONS_FILE.read_text())["versions"]) == 1
+
+
+def test_secrets_come_from_systemd_credentials_on_a_linux_host():
+    """T8: on the VPS, secrets live in systemd's credential store
+    (ImportCredential=qs.* in deploy/quant-singularity@.service), not in .env."""
+    import os
+
+    from config import settings
+    assert "QS_HEARTBEAT_URL" in settings.SECRET_KEYS
+    saved = os.environ.get("CREDENTIALS_DIRECTORY")
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "qs.TELEGRAM_BOT_TOKEN").write_text("tok-123\n")
+        os.environ["CREDENTIALS_DIRECTORY"] = d
+        try:
+            assert settings.credential_get("TELEGRAM_BOT_TOKEN") == "tok-123"
+            assert settings.credential_get("DISCORD_WEBHOOK_URL") == ""      # not stored: empty, no error
+        finally:
+            if saved is None:
+                os.environ.pop("CREDENTIALS_DIRECTORY", None)
+            else:
+                os.environ["CREDENTIALS_DIRECTORY"] = saved
+    unit = (Path(__file__).resolve().parent.parent / "deploy/quant-singularity@.service").read_text()
+    assert "ImportCredential=qs.*" in unit and "Restart=always" in unit and "%I.py" in unit
+
+
+def test_ai_modules_never_load_the_order_path():
+    """meta/ and self_evolve/ may only propose: importing any of them must not
+    pull in execution/ (CLAUDE.md rule 1)."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    mods = [f"{p.parent.name}.{p.stem}" for d in ("meta", "self_evolve")
+            for p in sorted((root / d).glob("*.py")) if p.stem != "__init__"]
+    assert "self_evolve.research_agent" in mods
+    code = ("import importlib, sys\n"
+            f"for m in {mods!r}: importlib.import_module(m)\n"
+            "print([m for m in sys.modules if m == 'execution' or m.startswith('execution.')])")
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == "[]", out.stdout[-500:]
+
+
 # ── runner ───────────────────────────────────────────────────────────────────
 
 def _run():

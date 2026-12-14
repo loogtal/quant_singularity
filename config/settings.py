@@ -37,7 +37,7 @@ KEYCHAIN_SERVICE = "quant_singularity"
 SECRET_KEYS = (
     "BINANCE_API_KEY", "BINANCE_API_SECRET",
     "QS_WATCHDOG_API_KEY", "QS_WATCHDOG_API_SECRET",
-    "TELEGRAM_BOT_TOKEN", "DISCORD_WEBHOOK_URL", "ANTHROPIC_API_KEY",
+    "TELEGRAM_BOT_TOKEN", "DISCORD_WEBHOOK_URL", "ANTHROPIC_API_KEY", "QS_HEARTBEAT_URL",
 )
 
 
@@ -54,9 +54,21 @@ def keychain_get(name: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def credential_get(name: str) -> str:
+    """Linux host: systemd credential qs.<name> (ImportCredential=qs.* in
+    deploy/quant-singularity@.service), stored under /etc/credstore[.encrypted]/."""
+    d = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not d:
+        return ""
+    try:
+        return (Path(d) / f"qs.{name}").read_text().strip()
+    except OSError:
+        return ""
+
+
 for _k in SECRET_KEYS:
     if not os.environ.get(_k):
-        _v = keychain_get(_k)
+        _v = keychain_get(_k) or credential_get(_k)
         if _v:
             os.environ[_k] = _v
 
