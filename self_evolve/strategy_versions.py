@@ -10,8 +10,9 @@ human-approved one runs with real money.
               version → that engine opens nothing (DEFAULTS only manage exits).
               New proposals are recorded as candidates and never applied.
 
-Approval needs the promotion criteria (R:R, bounds) AND a GO from the edge_gate
-walk-forward run on that version's own params — a few minutes, fresh data each time.
+Approval needs the promotion criteria (R:R, bounds) AND a GO from the edge_gate:
+the real engine replayed with that version's params over the recorded windows
+(>= 4, newest within 35 days; scripts/edge_gate.py gate_version) — ~20 minutes.
 
 CLI (approval takes effect on the next bot restart):
     python -m self_evolve.strategy_versions                  # list versions

@@ -7,8 +7,10 @@ accounts die. This gate operationalises "think for itself → decide NOT to trad
 when there is no edge" — the single most important control for the stated goals
 ("minimise loss, survive years").
 
-It re-runs the REAL-strategy walk-forwards (active + passive) with realistic costs
-and emits a per-engine GO/NO-GO with reasons. Intended to be run before enabling
+Version approval and the go-live check use gate_version(): the REAL DualEngine
+replayed over recorded windows (--engine). The default CLI run below is the older
+proxy harness (strategy classes only, stops on 15m closes); it has been optimistic,
+so use it for comparison only. Both emit a GO/NO-GO with reasons. Intended to be run before enabling
 live capital (and could later gate the live loop directly).
 
 A GO requires ALL of:
@@ -178,13 +180,38 @@ def _engine_verdicts(windows: list, capital: dict) -> dict:
     return out
 
 
-def gate_version(strategy: str, params: dict) -> dict:
-    """{"go", "modes"} for one strategy version's params, on the default windows.
-    modes: per active mode tested here; live trades only the modes marked True."""
-    if strategy == "active":
-        modes: dict[str, bool] = {}
-        return {"go": gate_active(3.0, 10.0, params, modes), "modes": modes}
-    return {"go": gate_passive(18.0, 90.0, params), "modes": {}}
+MAX_WINDOW_AGE_DAYS = 35   # the newest recorded window must be this recent
+
+
+def replay_windows(directory: Path | None = None) -> list:
+    """Recorded windows with 1m bars (scripts/record_replay_data.py [--end DATE]),
+    oldest first. ponytail: every file counts as one window; don't record overlaps."""
+    if directory is None:
+        from config.settings import STORAGE_DIR
+        directory = STORAGE_DIR / "replay"
+    return sorted(Path(directory).glob("????-??-??_*_1m.json.gz"))
+
+
+def gate_version(strategy: str, params: dict, windows: list | None = None) -> dict:
+    """{"go", "modes"} for one strategy version's params, judged on the REAL engine
+    replayed over the recorded windows (the other engine runs its DEFAULTS).
+    modes: per active mode that traded; live trades only the modes marked True.
+    Fail-closed: fewer than MIN_WINDOWS windows, or none recent, is NO-GO."""
+    from datetime import datetime, timedelta, timezone
+
+    from core import clock
+    windows = replay_windows() if windows is None else windows
+    newest = max((datetime.strptime(Path(w).name[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                  for w in windows), default=None)
+    reason = None
+    if len(windows) < MIN_WINDOWS:
+        reason = f"only {len(windows)} recorded window(s) with 1m bars, need {MIN_WINDOWS}"
+    elif clock.utcnow() - newest > timedelta(days=MAX_WINDOW_AGE_DAYS):
+        reason = f"newest window ends {newest:%Y-%m-%d}, older than {MAX_WINDOW_AGE_DAYS} days"
+    if reason:
+        print(f"  {strategy:<28} NO-GO  ({reason}; record with scripts/record_replay_data.py --days 30)")
+        return {"go": False, "modes": {}}
+    return gate_engine(windows, {strategy: params}, jobs=min(4, len(windows)))[strategy]
 
 
 def main():

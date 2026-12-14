@@ -293,7 +293,7 @@ def _check_edge_gate():
         raise ValueError(
             "edge_gate: NO-GO for both engines — no validated edge in the current "
             "regime. Deploying real capital now would lose money. Run "
-            "`python scripts/edge_gate.py` for details. Override (unsafe): "
+            "`python scripts/edge_gate.py --engine storage/replay/*_1m.json.gz` for details. Override (unsafe): "
             "QS_SKIP_EDGE_GATE=true"
         )
     return f"edge_gate: active={'GO' if active_go else 'NO-GO'} passive={'GO' if passive_go else 'NO-GO'}"

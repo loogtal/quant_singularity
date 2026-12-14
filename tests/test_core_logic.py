@@ -1342,6 +1342,38 @@ def test_paper_close_charges_funding_settled_while_open():
     assert abs((a["pnl"] - b["pnl"]) - free["px"] * 0.0003) < 1e-3, (a["pnl"], b["pnl"], free["px"])
 
 
+def test_version_approval_is_judged_on_the_real_engine_over_recorded_windows():
+    """approve() and golive judged a version on the proxy harness, shown to be
+    optimistic (look-ahead, stops on 15m closes): a NO-GO on the real engine
+    could still be approved for live."""
+    from datetime import datetime, timezone
+
+    import scripts.edge_gate as eg
+    from core import clock
+    tmp = Path(tempfile.mkdtemp())
+    calls = []
+    saved = eg.gate_engine
+    eg.gate_engine = lambda ds, params, jobs=2: calls.append((list(ds), params)) or {
+        "active": {"go": True, "modes": {"momentum": True}}, "passive": {"go": False, "modes": {}}}
+    try:
+        clock.freeze(datetime(2026, 12, 20, tzinfo=timezone.utc).timestamp())
+        for end in ("2026-09-15", "2026-10-15", "2026-11-14"):
+            (tmp / f"{end}_30d_1m.json.gz").touch()
+        (tmp / "2026-12-14_30d.json.gz").touch()           # no 1m bars: stops would be checked on 15m closes
+        ws = eg.replay_windows(tmp)
+        assert len(ws) == 3, ws
+        assert eg.gate_version("active", {"x": 1}, ws) == {"go": False, "modes": {}} and not calls
+        (tmp / "2026-12-14_30d_1m.json.gz").touch()
+        ws = eg.replay_windows(tmp)
+        assert eg.gate_version("active", {"x": 1}, ws) == {"go": True, "modes": {"momentum": True}}
+        assert calls == [(ws, {"active": {"x": 1}})]       # only this version's params, on every window
+        clock.freeze(datetime(2027, 2, 1, tzinfo=timezone.utc).timestamp())   # newest window 49 days old
+        assert eg.gate_version("active", {"x": 1}, ws)["go"] is False and len(calls) == 1
+    finally:
+        eg.gate_engine = saved
+        clock.freeze(None)
+
+
 def test_engine_gate_judges_each_mode_over_windows_and_fails_closed():
     from scripts.edge_gate import _engine_verdicts
 
