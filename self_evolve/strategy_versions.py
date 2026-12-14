@@ -114,7 +114,9 @@ def approve(vid: str, by: str = "human", gate=_edge_gate) -> dict:
     go = result["go"]
     reg = _load()                            # re-read: the bot may have written meanwhile
     v = _find(reg, vid)
-    v["edge_gate"] = {**result, "at": _now()}
+    # The venue it was judged for: live refuses a GO judged on another (DualEngine._live_blocked).
+    from config.settings import MARKET
+    v["edge_gate"] = {**result, "market": MARKET, "at": _now()}
     if go:
         reg["live"][v["strategy"]] = vid
         reg["approvals"].append({"strategy": v["strategy"], "id": vid, "by": by, "at": _now()})

@@ -16,6 +16,7 @@ The plan and task list are in docs/BLUEPRINT.md §6. Python: `.venv/bin/python`.
 8. **Backtests must not see the future.** Data goes through `PointInTimeMarket`, and fees, slippage and funding are always charged.
    Trading code reads time only through `core.clock` (`now()`/`utcnow()`), never `time.time()` or `datetime.now()`. Only replays call `clock.freeze()`, never the bot process. Replays reach market data only through `data/pit_exchange.py`, which shows a bar only after it has closed (`open + timeframe <= now`). Live sees the same: `BinanceClient.get_ohlcv` drops the forming bar, and entries measure TP/SL from the current price.
 9. **Paper is the default.** Never set `QS_LIVE_MODE=true`, place real orders, or use mainnet keys in tests.
+   Live orders go where `QS_MARKET` says (`futures` | `spot`). Spot is long-only and its differences live only in `exchange/binance_spot.py`; live refuses an edge_gate GO judged for the other market.
 
 ## Coding standards
 

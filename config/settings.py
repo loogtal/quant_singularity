@@ -65,6 +65,12 @@ for _k in SECRET_KEYS:
 LIVE_MODE = _env_bool("QS_LIVE_MODE", False)
 PAPER_MODE = not LIVE_MODE
 
+# Where orders go (BLUEPRINT 0.1): "futures" = USDT-M; "spot" = long-only, no
+# leverage or funding (exchange/binance_spot.py). Signals use futures data either way.
+MARKET = os.getenv("QS_MARKET", "futures").strip().lower()
+if MARKET not in ("futures", "spot"):
+    raise ValueError(f"QS_MARKET must be 'futures' or 'spot', not {MARKET!r}")
+
 # --- Binance API (only needed for live) ---
 BINANCE_API_KEY = os.getenv("BINANCE_API_KEY", "")
 BINANCE_API_SECRET = os.getenv("BINANCE_API_SECRET", "")

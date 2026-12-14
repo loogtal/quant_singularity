@@ -4,6 +4,7 @@ from config.settings import (
     INITIAL_CAPITAL,
     LIVE_CONFIRM,
     LIVE_MODE,
+    MARKET,
     MAX_LIVE_ORDER_USDT,
     MAX_POSITION_FRACTION,
 )
@@ -18,6 +19,9 @@ class LiveSafety:
         price: float,
         equity: float,
     ) -> tuple[bool, str]:
+        if MARKET == "spot" and side != "LONG":
+            return False, "spot is long-only"
+
         if not LIVE_MODE:
             return True, "paper"
 

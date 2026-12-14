@@ -49,6 +49,9 @@ class Alerting:
     def halt(self, reason: str):
         self._broadcast("🛑 HALT", reason, color=15158332, critical=True)
 
+    def data_feed(self, detail: str):
+        self._broadcast("📡 DATA FEED", detail, color=15158332, critical=True)
+
     # ── daily target reached → withdrawal notification ────────────────────────
 
     def daily_target_reached(

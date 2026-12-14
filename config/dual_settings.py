@@ -1,6 +1,6 @@
 """Dual strategy configuration for Quant Singularity."""
 
-from config.settings import _env_bool, _env_float, _env_int
+from config.settings import MARKET, _env_bool, _env_float, _env_int
 
 TOTAL_CAPITAL = _env_float("QS_TOTAL_CAPITAL", 1000)
 
@@ -39,7 +39,8 @@ DUAL_ALLOW_SAME_SYMBOL_STACKING = _env_bool("QS_DUAL_ALLOW_SAME_SYMBOL_STACKING"
 MAX_PORTFOLIO_DRAWDOWN = _env_float("QS_MAX_PORTFOLIO_DRAWDOWN", 0.15)
 KILL_SWITCH_EQUITY = _env_float("QS_KILL_SWITCH_EQUITY", TOTAL_CAPITAL * 0.85)
 
-PASSIVE_LEVERAGE = _env_int("QS_PASSIVE_LEVERAGE", 1)   # long-term: no leverage
-ACTIVE_LEVERAGE  = _env_int("QS_ACTIVE_LEVERAGE",  2)   # intraday: 2x
+# Spot has no leverage: anything else makes the spot adapter refuse the entry.
+PASSIVE_LEVERAGE = 1 if MARKET == "spot" else _env_int("QS_PASSIVE_LEVERAGE", 1)   # long-term: no leverage
+ACTIVE_LEVERAGE  = 1 if MARKET == "spot" else _env_int("QS_ACTIVE_LEVERAGE",  2)   # intraday: 2x
 
 DUAL_MODE = _env_bool("QS_DUAL_MODE", False)

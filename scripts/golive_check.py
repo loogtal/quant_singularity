@@ -114,6 +114,19 @@ def _check_futures_enabled():
             )
         raise ValueError(f"Cannot access futures account: {e}")
 
+def _check_spot_account():
+    """QS_MARKET=spot: reachable, and holding no coins. The bot reads every coin
+    in the account as one of its positions, so the account must be its own."""
+    from config.settings import BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNET
+    from exchange.binance_spot import SpotExchange
+    ex = SpotExchange.connect(BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNET)
+    held = ex.fetch_positions()
+    if held:
+        raise ValueError("spot account already holds " + ", ".join(f"{p['contracts']:g} {p['symbol']}" for p in held)
+                         + " — give the bot a dedicated (sub-)account")
+    return f"Spot account accessible — {ex.fetch_balance()['USDT']['free']:.2f} USDT free, no coins held"
+
+
 # ── 2. Capital & Risk Config ──────────────────────────────────────────────────
 
 def _check_capital_config():
@@ -389,7 +402,11 @@ def main():
     check("API keys configured",        _check_api_keys)
     check("Paper trading disabled",     _check_paper_trading_off)
     check("Binance connectivity",       _check_binance_connectivity)
-    check("Futures account accessible", _check_futures_enabled)
+    from config.settings import MARKET
+    if MARKET == "spot":
+        check("Spot account dedicated",     _check_spot_account)
+    else:
+        check("Futures account accessible", _check_futures_enabled)
 
     print(f"\n  {BOLD}Section 2: Capital & Risk Config{RESET}")
     check("Capital configuration",      _check_capital_config)

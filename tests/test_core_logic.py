@@ -562,6 +562,9 @@ def test_open_position_passes_account_equity_to_broker():
     seen = {}
 
     class _Recorder:
+        def get_price(self, symbol):
+            return 10.0
+
         def execute_order(self, *a, **kw):
             seen.update(kw)
             return None
@@ -656,6 +659,130 @@ def test_entry_levels_are_measured_from_the_price_traded_at():
     DualEngine._open_position(eng, passive, signal, "passive")
     assert seen["stop_loss"] == 104.5, seen          # 5% under 110, not 95 (already 13% away)
     assert (signal["entry_price"], signal["take_profit"]) == (110.0, 121.0), signal
+
+
+def test_entry_needs_a_live_price_near_the_signal_bar():
+    """With no live price the entry went ahead at the signal bar's price, and a
+    bad tick (10x off) was traded at as if it were the market."""
+    import logging
+    from types import SimpleNamespace
+
+    from core.dual_engine import DualEngine
+    from portfolio.portfolio_engine import PortfolioEngine
+
+    def no_price(symbol):
+        raise ConnectionError("No ticker")
+
+    orders = []
+    passive, active = PortfolioEngine(initial_cash=3500), PortfolioEngine(initial_cash=1500)
+    for get_price in (no_price, lambda s: 0.0, lambda s: 1000.0, lambda s: 101.0):
+        eng = SimpleNamespace(broker=SimpleNamespace(get_price=get_price,
+                                                     execute_order=lambda *a, **kw: orders.append(a)),
+                              passive_portfolio=passive, active_portfolio=active, log=logging.getLogger("test"))
+        eng._build_position_size = lambda pf, mx, px, e=eng: DualEngine._build_position_size(e, pf, mx, px)
+        DualEngine._open_position(eng, active, {"symbol": "X", "side": "LONG", "entry_price": 100.0,
+                                                "stop_loss": 99.0, "take_profit": 102.0,
+                                                "max_position_value": 100.0}, "active")
+    assert len(orders) == 1, orders                   # only the sane 101 trades
+
+
+def test_bad_or_stale_bars_never_reach_a_strategy():
+    """Bars went into signals unchecked: a broken candle, or a feed that had
+    stopped updating, was traded on. The client now refuses them."""
+    from core import clock
+    from data.binance_client import BinanceClient
+
+    tf = 900_000
+    t0 = 1_800_000_000_000 // tf * tf
+    good = [[t0 - k * tf, 100, 101, 99, 100.5, 10] for k in range(5, 0, -1)]   # newest closed at t0
+    feeds = {"good": good, "repeated ts": good[:3] + [good[2]] + good[4:]}
+    for name, ohlcv in (("high under close", [100, 99, 98, 100.5, 10]), ("zero price", [0, 101, 0, 100, 10]),
+                        ("nan", [100, 101, 99, float("nan"), 10]), ("negative volume", [100, 101, 99, 100, -1]),
+                        ("missing value", [100, 101, 99, 100, None])):
+        feeds[name] = good[:2] + [[good[2][0], *ohlcv]] + good[3:]
+
+    class _Ex:
+        rows = good
+
+        def fetch_ohlcv(self, symbol, timeframe, limit=None, **kw):
+            return self.rows[-limit:]
+
+    def served(rows, now_s):
+        ex.rows = rows
+        clock.freeze(now_s)
+        try:
+            return client.get_ohlcv("X", timeframe="15m", limit=5) is not None
+        except ConnectionError:
+            return False
+
+    ex, saved = _Ex(), BinanceClient._exchange
+    BinanceClient._exchange, client = ex, BinanceClient.__new__(BinanceClient)
+    try:
+        for name, rows in feeds.items():
+            assert served(rows, t0 / 1000 + 60) == (name == "good"), name
+        assert not served(good, t0 / 1000 + 20 * 60), "a newer bar closed 5 min ago: the feed is stale"
+    finally:
+        BinanceClient._exchange = saved
+        clock.freeze(None)
+
+
+def test_a_dead_feed_does_not_keep_serving_cached_bars():
+    """On a fetch error MarketData returned its cached bars however old, so a
+    dead feed kept strategies trading on prices from hours before."""
+    from core import clock
+    from data.market_data import MarketData
+
+    tf = 900_000
+    t0 = 1_800_000_000_000 // tf * tf
+    bars = [[t0 - k * tf, 100, 101, 99, 100, 10] for k in range(5, 0, -1)]
+
+    class _Client:
+        dead = False
+
+        def get_ohlcv(self, symbol, timeframe, limit):
+            if self.dead:
+                raise ConnectionError("feed down")
+            return bars
+
+    md = MarketData.__new__(MarketData)
+    md.client, md._cache = _Client(), {}
+    try:
+        clock.freeze(t0 / 1000 + 30)
+        assert len(md.get_ohlcv_df("X", "15m", 5)) == 5
+        md.client.dead = True
+        clock.freeze(t0 / 1000 + 5 * 60)        # cache expired, its newest bar still the latest
+        assert len(md.get_ohlcv_df("X", "15m", 5)) == 5
+        clock.freeze(t0 / 1000 + 20 * 60)       # a newer bar should exist by now
+        try:
+            md.get_ohlcv_df("X", "15m", 5)
+            raise AssertionError("stale cached bars served")
+        except ConnectionError:
+            pass
+    finally:
+        clock.freeze(None)
+
+
+def test_stale_feed_alerts_once_and_stops_new_entries():
+    import logging
+    from types import SimpleNamespace
+
+    from core.dual_engine import DualEngine
+
+    sent, down = [], [True]
+
+    def probe(symbol, timeframe, limit):
+        if down[0]:
+            raise ConnectionError("Bad OHLCV for BTC 15m: stale")
+        return [1]
+
+    eng = SimpleNamespace(_feed_down=False, log=logging.getLogger("test"),
+                          market_state=SimpleNamespace(market=SimpleNamespace(get_ohlcv_df=probe)),
+                          alerting=SimpleNamespace(data_feed=sent.append))
+    assert DualEngine._feed_problem(eng) and DualEngine._feed_problem(eng), "no entries while stale"
+    assert len(sent) == 1 and "stale" in sent[0], sent
+    down[0] = False
+    assert DualEngine._feed_problem(eng) is None
+    assert len(sent) == 2 and "recovered" in sent[1], sent
 
 
 def test_regime_shift_lock_does_not_stop_out_losing_passive_positions():
@@ -808,6 +935,7 @@ def test_versions_record_approve_and_roll_back():
         sv.approve(v2, gate=lambda s, p: gated.append((s, p)) or {"go": True, "modes": modes})
         assert gated == [("active", sv.live_params("active"))], "gate runs on the version's own params"
         assert sv.live_gate("active")["modes"] == modes, "per-mode verdicts reach the live bot"
+        assert sv.live_gate("active")["market"] == "futures", "the venue it was judged for"
         assert sv.live_params("active")["take_profit"] == 0.02
         assert "sharpe" not in sv.live_params("active")               # meta stripped
         sv.approve(v1, gate=lambda s, p: {"go": True, "modes": {}})   # rollback = approve older
@@ -916,6 +1044,7 @@ def test_live_opens_only_engines_and_modes_with_a_go():
                     "passive": {"go": False}},
         _build_position_size=lambda *a: sized.append(a) or 0.0,   # reached = gate passed
         _should_print_cycle=lambda: True, log=logging.getLogger("test"),
+        broker=SimpleNamespace(get_price=lambda s: 1.0),
     )
     eng._live_blocked = lambda s, sig: de.DualEngine._live_blocked(eng, s, sig)
 
@@ -942,6 +1071,176 @@ def test_live_opens_only_engines_and_modes_with_a_go():
         de.LIVE_MODE = saved
 
 
+class _SpotFake:
+    """ccxt.binance spot in memory: lot step 0.00001, 0.1% fee taken from the coin
+    bought, stops lock their coins, and Binance spot rejects reduceOnly."""
+
+    def __init__(self, prices=None, usdt=1000.0):
+        self.prices = prices or {"BTC/USDT": 100.0, "ETH/USDT": 10.0}
+        self.markets = {s: {} for s in self.prices}
+        self.free, self.locked, self.open, self.orders = {"USDT": usdt}, {}, {}, []
+        self.fail_sells, self._n = 0, 0
+
+    def load_markets(self, *a, **k):
+        return self.markets
+
+    def amount_to_precision(self, s, amount):
+        import ccxt
+        import math
+        v = math.floor(float(amount) * 1e5 + 1e-6) / 1e5
+        if v <= 0:
+            raise ccxt.InvalidOrder("amount below precision")
+        return str(v)
+
+    def fetch_order_book(self, s, limit=None, params=None):
+        return {"bids": [[self.prices[s] * 0.9999, 1]], "asks": [[self.prices[s] * 1.0001, 1]]}
+
+    def fetch_ticker(self, s, params=None):
+        return {"last": self.prices[s]}
+
+    def fetch_tickers(self, symbols=None, params=None):
+        return {s: {"last": self.prices[s]} for s in (symbols or self.prices)}
+
+    def fetch_balance(self, params=None):
+        cur = set(self.free) | set(self.locked)
+        bal = {c: {"free": self.free.get(c, 0.0), "used": self.locked.get(c, 0.0),
+                   "total": self.free.get(c, 0.0) + self.locked.get(c, 0.0)} for c in cur}
+        return {**bal, "total": {c: v["total"] for c, v in bal.items()}}
+
+    def create_order(self, s, type, side, amount, price=None, params=None):
+        import ccxt
+        params = params or {}
+        assert "reduceOnly" not in params and "workingType" not in params, params
+        self.orders.append((s, type, side, amount, dict(params)))
+        self._n += 1
+        base, px, oid = s.split("/")[0], self.prices[s], str(self._n)
+        if side == "sell" and self.free.get(base, 0.0) + 1e-12 < amount:
+            raise ccxt.InsufficientFunds(f"{amount} {base} > free {self.free.get(base, 0.0)}")
+        if params.get("stopLossPrice"):
+            self.free[base] -= amount
+            self.locked[base] = self.locked.get(base, 0.0) + amount
+            o = {"id": oid, "symbol": s, "side": side, "amount": amount, "status": "open",
+                 "triggerPrice": params["stopLossPrice"], "info": {"type": "STOP_LOSS"}}
+            self.open[oid] = o
+            return o
+        if side == "buy":
+            self.free["USDT"] -= amount * px
+            self.free[base] = self.free.get(base, 0.0) + amount * 0.999
+            return {"id": oid, "symbol": s, "side": side, "amount": amount, "filled": amount, "average": px,
+                    "status": "closed", "fees": [{"currency": base, "cost": amount * 0.001}]}
+        if self.fail_sells:
+            self.fail_sells -= 1
+            raise ccxt.NetworkError("timeout")
+        self.free[base] -= amount
+        self.free["USDT"] += amount * px * 0.999
+        return {"id": oid, "symbol": s, "side": side, "amount": amount, "filled": amount, "average": px,
+                "status": "closed"}
+
+    def fetch_open_orders(self, s=None, since=None, limit=None, params=None):
+        return [o for o in self.open.values() if s in (None, o["symbol"])]
+
+    def cancel_order(self, oid, s=None, params=None):
+        import ccxt
+        o = self.open.pop(oid, None)
+        if o is None:
+            raise ccxt.OrderNotFound(oid)
+        base = o["symbol"].split("/")[0]
+        self.locked[base] -= o["amount"]
+        self.free[base] += o["amount"]
+        return o
+
+    def cancel_all_orders(self, s=None, params=None):
+        for oid in [k for k, o in self.open.items() if o["symbol"] == s]:
+            self.cancel_order(oid, s)
+
+    def fetch_order(self, oid, s=None, params=None):
+        import ccxt
+        raise ccxt.OrderNotFound("-2013 Order does not exist")
+
+
+def test_spot_live_broker_books_what_the_account_holds_and_keeps_a_stop():
+    """On spot the fee comes out of the coin bought, a stop locks its coins and
+    there is no reduce-only: the futures path got all three wrong."""
+    from exchange.binance_spot import SpotExchange
+
+    fake = _SpotFake()
+    ex = SpotExchange(fake)
+    b = _live_broker(ex)
+    fill = b.execute_order(BTC, "LONG", 0.01, equity=1000, leverage=1, stop_loss=95.0)
+    assert fill and fill["size"] == 0.00999, fill                 # net of 0.00001 BTC fee
+    assert [(o["amount"], o["triggerPrice"]) for o in fake.fetch_open_orders("BTC/USDT")] == [(0.00999, 95.0)]
+    pos = {**fill, "entry_price": fill["price"]}
+    with _patched(RETRY_DELAY_SEC=0):
+        fake.fail_sells = 3                                        # every attempt times out
+        try:
+            b.close_position(dict(pos))
+            raise AssertionError("a failed close was reported as done")
+        except RuntimeError:
+            pass
+        assert [o["amount"] for o in fake.fetch_open_orders("BTC/USDT")] == [0.00999], "stop restored"
+        b.close_position({**pos, "size": 0.005})                   # partial: the rest keeps a stop
+        assert [o["amount"] for o in fake.fetch_open_orders("BTC/USDT")] == [0.00499]
+        b.close_position({**pos, "size": 0.00499})
+    assert fake.fetch_open_orders("BTC/USDT") == [] and ex.fetch_positions() == []
+    fake.prices["BTC/USDT"] = 120.0
+    with _patched(MARKET="spot"):
+        assert b.get_price(BTC) == 120.0, "spot trades at, and measures stops from, the spot price"
+
+
+def test_spot_refuses_shorts_and_futures_judgements():
+    import logging
+    from types import SimpleNamespace
+
+    import ccxt
+
+    import core.dual_engine as de
+    import risk.live_safety as ls
+    from exchange.binance_spot import SpotExchange
+
+    fake = _SpotFake()
+    try:
+        SpotExchange(fake).create_market_order(BTC, "sell", 0.01, params={"reduceOnly": False})
+        raise AssertionError("spot sold coins it doesn't hold: a short")
+    except ccxt.InvalidOrder:
+        pass
+    assert fake.orders == []
+
+    def no_broker(symbol):
+        raise AssertionError("a short reached the broker")
+
+    saved = ls.MARKET, de.MARKET
+    ls.MARKET = de.MARKET = "spot"
+    try:
+        assert ls.LiveSafety().validate_order(BTC, "SHORT", 0.01, 100.0, 1000.0)[0] is False
+        eng = SimpleNamespace(broker=SimpleNamespace(get_price=no_broker), log=logging.getLogger("test"))
+        assert de.DualEngine._open_position(eng, None, {"symbol": BTC, "side": "SHORT", "entry_price": 1.0},
+                                            "passive") is False
+        gated = SimpleNamespace(_live_gate={"passive": {"go": True}})          # judged before spot existed
+        assert de.DualEngine._live_blocked(gated, "passive", {}), "a futures GO must not open spot"
+        gated._live_gate = {"passive": {"go": True, "market": "spot"}}
+        assert de.DualEngine._live_blocked(gated, "passive", {}) is None
+        assert de.DualEngine._round_trip_fee(1000.0) == 2.0                    # 0.1% a side
+        assert de.DualEngine._funding_cost(eng, {"symbol": BTC, "side": "LONG", "opened_at": 0}, 1000.0) == 0.0
+    finally:
+        ls.MARKET, de.MARKET = saved
+
+
+def test_spot_positions_and_equity_for_reconcile_and_watchdog():
+    from exchange.binance_spot import SpotExchange
+    from risk.watchdog import find_breaches, flatten
+
+    fake = _SpotFake()
+    fake.free.update({"BTC": 0.0100049, "ETH": 0.000004})       # ETH: dust under one lot step
+    ex = SpotExchange(fake)
+    assert [(p["symbol"], p["contracts"], p["side"]) for p in ex.fetch_positions()] == [(BTC, 0.01, "long")]
+    assert abs(ex.fetch_balance()["USDT"]["total"] - 1001.0) < 1e-9   # USDT + coins at last price
+    books = {BTC: 0.01}
+    assert "nostop:" + BTC in find_breaches(ex, books, max_notional=1e9, min_equity=0)
+    ex.create_order(BTC, "STOP_MARKET", "sell", 0.01, params={"stopPrice": 95.0, "reduceOnly": True})
+    assert find_breaches(ex, books, max_notional=1e9, min_equity=0) == {}
+    assert flatten(ex) == [] and ex.fetch_positions() == []
+
+
 def test_safety_alerts_ignore_the_chatty_alert_switch():
     from types import SimpleNamespace
 
@@ -956,6 +1255,8 @@ def test_safety_alerts_ignore_the_chatty_alert_switch():
     assert sent == [], "trade alerts stay off"
     a.halt("kill switch")
     assert len(sent) == 1 and "kill switch" in sent[0], "a halt always reaches you"
+    a.data_feed("stale")
+    assert len(sent) == 2, "a dead data feed always reaches you"
 
 
 def test_golive_needs_a_positive_paper_record_per_mode():
@@ -1261,7 +1562,9 @@ def _synthetic_recording(path: Path, end_ms: int = 1_735_689_600_000) -> None:
                    "start_ms": end_ms - 86_400_000, "end_ms": end_ms}, f)
 
 
-REPLAY_SNAPSHOT = "74003d978702351c"
+# Each timeframe here is its own random walk, so passive signals (1d/4h bars) sit
+# far from the 15m ticker and the entry price band refuses them: active only.
+REPLAY_SNAPSHOT = "20f2605e9e1e955e"
 
 
 def test_engine_replay_is_isolated_offline_and_deterministic():

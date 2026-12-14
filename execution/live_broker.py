@@ -19,9 +19,11 @@ from datetime import datetime, timezone
 
 import ccxt
 
-from config.settings import LIVE_MODE, STORAGE_DIR, _env_bool, _env_float
+from config.settings import (BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNET, LIVE_MODE, MARKET,
+                             STORAGE_DIR, _env_bool, _env_float)
 from data.binance_client import BinanceClient
 from data.market_data import MarketData
+from exchange.binance_spot import SpotExchange
 from risk.live_safety import LiveSafety
 
 _ORDER_LOG = STORAGE_DIR / "orders.jsonl"
@@ -48,7 +50,10 @@ class LiveBroker:
         self.client  = BinanceClient()
         self.market  = price_feed or MarketData()
         self.safety  = LiveSafety()
-        self._ex     = self.client.get_exchange()
+        if MARKET == "spot":      # same calls, answered by a spot account (long-only)
+            self._ex = SpotExchange.connect(BINANCE_API_KEY, BINANCE_API_SECRET, BINANCE_TESTNET)
+        else:
+            self._ex = self.client.get_exchange()
         if not self._ex or not getattr(self._ex, "apiKey", None):
             raise RuntimeError("LiveBroker requires BINANCE_API_KEY and BINANCE_API_SECRET")
 
@@ -57,6 +62,8 @@ class LiveBroker:
     # ── helpers ──────────────────────────────────────────────────────────────
 
     def get_price(self, symbol: str) -> float:
+        if MARKET == "spot":   # trade at, and measure stops from, the venue's own price
+            return float(self._ex.fetch_ticker(symbol)["last"])
         return self.market.get_price(symbol)
 
     def _log_order(self, data: dict) -> None:

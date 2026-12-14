@@ -13,9 +13,9 @@
 | บทบาท LLM agents | **เสนออย่างเดียว** | ไม่อยู่ในเส้นทางส่งออเดอร์ ทุกข้อเสนอ → version registry → edge_gate → คนอนุมัติ |
 | ฐานข้อมูล | **SQLite + JSON (เขียนแบบ atomic) ต่อไป** | สเปกข้อ 13 ให้เลือกตามจำเป็น เพิ่ม Postgres/Timescale/Redis/Chroma เมื่อมีปัญหาที่ SQLite แก้ไม่ได้จริง |
 | โครงสร้าง process | **bot 1 process + watchdog แยก + collector + watcher (launchd)** | ยังไม่ทำ microservices หรือ event bus จนกว่าจะรันหลายเครื่อง |
-| Exchange | **รอคุณยืนยัน** — ดู 0.1 | สเปกระบุ Binance Global Spot แต่ระบบปัจจุบันเป็น USDT-M Futures |
+| Exchange | **Live ครั้งแรก = Spot long-only, Futures อยู่ใน paper** (ตัดสิน 2026-12-14) — ดู 0.1 | สเปกระบุ Binance Global Spot; `QS_MARKET=spot` |
 
-### 0.1 Spot หรือ Futures (รอตัดสินใจ)
+### 0.1 Spot หรือ Futures (ตัดสินแล้ว 2026-12-14: Spot long-only สำหรับ live)
 
 - **Spot**: long-only ไม่มี leverage, liquidation หรือ funding จึงเสี่ยงน้อยที่สุดและตรงสเปก แต่ passive short และ funding_arb ใช้ไม่ได้ และ stop บน Spot เป็น STOP_LOSS_LIMIT/OCO ซึ่งอาจไม่ fill ตอนราคากระโดด
 - **Futures**: คือระบบทั้งหมดที่มีตอนนี้ และเทสต์แล้ว แต่มีความเสี่ยง liquidation
@@ -28,7 +28,7 @@
 | สเปก | โมดูลปัจจุบัน | สถานะ | ช่องว่าง |
 |---|---|---|---|
 | 2 Data layer | `data/binance_client.py`, `market_data.py`, `websocket_feed.py`, `funding_data.py`, `news_feed.py`, `meta/market_intelligence.py`, `scripts/collect_microstructure.py` | บางส่วน | มีแค่ Binance ยังไม่มี Bitkub/yfinance และยังไม่มี adapter สำหรับเพิ่ม/ถอดแหล่งข้อมูล |
-| 3 Validation | — | **ขาด** | ยังไม่มีชั้นตรวจราคา, timestamp และข้อมูลค้าง ส่วน look-ahead มีกันแล้วเฉพาะใน replay (`PointInTimeMarket`) |
+| 3 Validation | `data/validation.py` (ผ่าน `BinanceClient.get_ohlcv` ทั้ง live และ replay), feed probe ใน `DualEngine._feed_problem`, กรอบราคาเข้าไม้ | **เสร็จ (T2)** | ยังไม่เทียบหลายแหล่ง (มี Binance แหล่งเดียว) และช่องว่างกลางประวัติยังผ่าน |
 | 4 Multi-agent | `meta/ai_brain.py` (LLM วันละครั้ง; ใน live เสนออย่างเดียว) | จงใจเลื่อน | สร้างหลังมี edge แล้ว (T6) |
 | 5 Decision | `core/dual_engine.py`, `strategy/*`, `meta/strategy_bandit.py`, gates (APC, LGBM, EV) | มี (rule-based) | รองรับ No-trade แล้ว |
 | 6 Portfolio | `DualCapitalAllocator`, `risk/correlation_filter.py`, `risk/kelly.py` | บางส่วน | ยังไม่มีเพดาน exposure ต่อสินทรัพย์ระดับพอร์ต |
@@ -89,9 +89,8 @@ mean_reversion ได้ GO จาก backtest (พารามิเตอร�
 
 ```
 exchange/                 ใหม่ (T3)
-  base.py                 ExchangeAdapter protocol
-  binance_futures.py      ย้าย logic จาก execution/live_broker.py
-  binance_spot.py
+  binance_spot.py         บัญชี spot ที่ตอบ ccxt call ชุดเดียวกับ binanceusdm (LiveBroker/reconcile/watchdog ไม่ต้องแยกเส้นทาง)
+                          ponytail: ไม่มี adapter protocol แยกจนกว่าจะมี exchange ที่ 3 (เช่น Bitkub)
 data/validation.py        ใหม่ (T2)
 backtest/engine_replay.py ใหม่ (T1) — replay ผ่าน DualEngine ตัวจริง
 storage/orders.db         ใหม่ (T4) — order lifecycle
@@ -165,8 +164,8 @@ Order = `{id, client_id, symbol, side, amount, filled, average, status}`
 | # | งาน | เกณฑ์ว่าเสร็จ |
 |---|---|---|
 | **T1** ✅ (เสร็จ: ✅ clock seam · ✅ point-in-time exchange `data/pit_exchange.py` + `scripts/record_replay_data.py` สำหรับ scanner/intel/funding/F&G · ✅ แก้ look-ahead ใน PointInTimeMarket ซึ่งเป็นที่มาของ GO เดียวที่เคยได้ · ✅ `backtest/engine_replay.py` รัน DualEngine ตัวจริงย้อนหลัง (temp storage, ตัด network, ผลซ้ำได้) · ✅ ระหว่างรอบ 15m ตรวจ stop/TP ทุก 1m ด้วยแท่ง 1m (`--check-min`) · ✅ paper/replay คิด funding ตอนปิดไม้ · ✅ `scripts/edge_gate.py --engine <dataset ต่อช่วง>` ตัดสิน GO/NO-GO ราย strategy/mode จาก engine replay หลายช่วง (`record_replay_data.py --end` บันทึกช่วงย้อนหลัง) · ✅ snapshot trade list ของ replay บน recording สังเคราะห์ที่อยู่ในเทสต์ เพราะ dataset จริงไม่อยู่ใน git) | **Backtest = Live logic**: `backtest/engine_replay.py` ใช้ DualEngine ตัวจริงกับ PaperBroker + PointInTimeMarket, ปิด network/AI/websocket ขั้นแรกคือ clock seam (แทน `time.time()`/`datetime.now()` ที่ใช้ตัดสินใจ) ตามด้วย point-in-time scanner, intel และ funding | replay ชุดข้อมูล 30 วันที่ตายตัวได้ trade list ตรง snapshot; มีเทสต์ว่าดึงแท่งอนาคตไม่ได้; edge_gate เลือกใช้ได้ |
-| T2 | **Data validation + feed ค้าง**: `data/validation.py` ตรวจ OHLC, ts เรียงและไม่อยู่ในอนาคต, ช่องว่าง, ticker เทียบ close; ถ้า feed ค้างเกิน N นาที ห้ามเข้าเทรดและส่ง alert | เทสต์ด้วยแท่งเสียแต่ละแบบ |
-| T3 | **ExchangeAdapter + Binance Spot** (หลังคุณตัดสินใจ 0.1) | fake-exchange tests ผ่าน และรันบน Spot testnet ได้ |
+| **T2** ✅ (เสร็จ: ✅ แท่งเสีย (ค่าหาย/NaN, ราคา ≤ 0, volume ติดลบ, high/low ไม่ครอบ open/close, ts ไม่เพิ่ม) และแท่งค้างถูกปฏิเสธใน `get_ohlcv` · ✅ cache ใน `MarketData` ไม่คืนแท่งที่ค้างแล้ว · ✅ BTC 15m ค้างหรือเสีย: ไม่เปิดไม้ใหม่ ส่ง alert critical ครั้งเดียวและแจ้งตอนกลับมา (stop ยังทำงาน) · ✅ ไม่มีราคาสด หรือราคาสดห่างจากแท่งสัญญาณ > 15%: ไม่เข้าไม้ · ponytail: ช่องว่างกลางประวัติยังผ่าน) | **Data validation + feed ค้าง**: `data/validation.py` ตรวจ OHLC, ts เรียงและไม่อยู่ในอนาคต, ช่องว่าง, ticker เทียบ close; ถ้า feed ค้างเกิน N นาที ห้ามเข้าเทรดและส่ง alert | เทสต์ด้วยแท่งเสียแต่ละแบบ |
+| **T3** ✅ โค้ด (เสร็จ: ✅ `QS_MARKET=futures\|spot` · ✅ `exchange/binance_spot.py` ตอบ ccxt call ชุดเดิมของ LiveBroker/reconcile/watchdog ด้วยบัญชี spot: ปฏิเสธ short, `filled` หักค่าธรรมเนียมที่เป็นเหรียญ, stop = STOP_LOSS ที่ล็อกเหรียญ จึงยกเลิกก่อนขายแล้ววางคืนบนส่วนที่ยังถือ (close ล้ม = stop กลับมา), position = ยอดเหรียญปัดลง lot step, equity = USDT + มูลค่าเหรียญ · ✅ spot ใน engine: long-only ทั้ง paper/live, ค่าธรรมเนียม 0.1%/ขา, ไม่มี funding, leverage 1 · ✅ approve บันทึกตลาดที่ใช้ตัดสิน และ live ปฏิเสธ GO ที่ตัดสินบนอีกตลาด · ✅ golive_check ตรวจว่าบัญชี spot ไม่มีเหรียญค้าง · ⬜ รัน `scripts/spot_testnet_smoke.py` ด้วย Spot testnet key — ต้องใช้ key ของคุณ) | ExchangeAdapter + Binance Spot | fake-exchange tests ผ่าน และรันบน Spot testnet ได้ |
 | T4 | **Order lifecycle + crash recovery** (ตาราง `orders`) | fake ที่ kill ระหว่างส่งกับ fill พอ restart แล้วไม่ส่งซ้ำ |
 | T5 | **Monitoring**: feed staleness, API error rate, latency ใน `/api/status` และ Telegram | alert ยิงจริงในเทสต์ด้วย notifier ปลอม |
 | T6 | **Research agent (LLM)**: อ่าน trade memory + backtest แล้วออก candidate version พร้อมเหตุผลและ prompt version | เทสต์ import graph: ห้าม import `execution/` |
@@ -179,11 +178,12 @@ Order = `{id, client_id, symbol, side, amount, filled, average, status}`
 
 1. มีเวอร์ชันที่อนุมัติแล้วและได้ edge_gate **GO** บนข้อมูลใหม่ (≥4 windows, total > 0, ≥55% ของ windows กำไร, worst DD < 25%) และ backtest ต้องใช้ logic จริงแล้ว (T1 เสร็จ)
 2. รัน paper เวอร์ชันนั้น ≥30 วัน, expectancy หลังค่าธรรมเนียม ≥ 0, ไม่เคยโดน HALT จาก reconcile (`golive_check` ตรวจแล้ว: แต่ละโหมดต้องมี ≥30 paper trades และค่าเฉลี่ยเป็นบวก)
-3. watchdog รันด้วย API key ของตัวเอง (เทรดได้อย่างเดียว ห้ามถอน และผูก IP) และตั้ง `QS_WATCHDOG_MIN_EQUITY` ให้ตรงกับบัญชีจริง
-4. ทดสอบแจ้งเตือน Telegram แล้วภายใน 24 ชม.
-5. ซ้อม kill switch: สร้าง `storage/HALT` เองแล้วบอทหยุดเปิดเทรด, ทดสอบ watchdog flatten บน testnet
-6. เริ่มด้วยทุนน้อย (เช่น ≤10% ของที่ตั้งใจ) และตั้ง `QS_MAX_LIVE_ORDER_USDT` ให้สัมพันธ์กับทุนนั้น
-7. คนรัน `scripts/golive_check.py` ผ่านทุกข้อ แล้วเปลี่ยน `QS_LIVE_MODE` เอง
+3. ถ้า `QS_MARKET=spot`: ใช้ sub-account ที่มีแค่ USDT (บอทนับทุกเหรียญในบัญชีเป็น position ของมัน, ไม่ถือ BNB) และ approve เวอร์ชันโดยตั้ง `QS_MARKET=spot` ไว้ใน environment (replay ตัดสินแบบ long-only + ค่าธรรมเนียม spot); `scripts/spot_testnet_smoke.py` ต้อง PASS
+4. watchdog รันด้วย API key ของตัวเอง (เทรดได้อย่างเดียว ห้ามถอน และผูก IP) และตั้ง `QS_WATCHDOG_MIN_EQUITY` ให้ตรงกับบัญชีจริง
+5. ทดสอบแจ้งเตือน Telegram แล้วภายใน 24 ชม.
+6. ซ้อม kill switch: สร้าง `storage/HALT` เองแล้วบอทหยุดเปิดเทรด, ทดสอบ watchdog flatten บน testnet
+7. เริ่มด้วยทุนน้อย (เช่น ≤10% ของที่ตั้งใจ) และตั้ง `QS_MAX_LIVE_ORDER_USDT` ให้สัมพันธ์กับทุนนั้น
+8. คนรัน `scripts/golive_check.py` ผ่านทุกข้อ แล้วเปลี่ยน `QS_LIVE_MODE` เอง
 
 ---
 

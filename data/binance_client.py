@@ -10,6 +10,7 @@ from config.settings import (
     BINANCE_TESTNET,
     LIVE_MODE,
 )
+from data.validation import ohlcv_problem
 
 
 class BinanceClient:
@@ -84,9 +85,14 @@ class BinanceClient:
                 bars = ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit + 1)
                 tf_ms = ccxt.Exchange.parse_timeframe(timeframe) * 1000
                 now_ms = clock.now() * 1000
-                return [b for b in bars if b[0] + tf_ms <= now_ms][-limit:]
+                bars = [b for b in bars if b[0] + tf_ms <= now_ms][-limit:]
             except Exception:
                 pass
+            else:
+                bad = ohlcv_problem(bars, timeframe, now_ms)
+                if bad is None:
+                    return bars
+                raise ConnectionError(f"Bad OHLCV for {symbol} {timeframe}: {bad}")
         raise ConnectionError(f"No OHLCV for {symbol}")
 
     def list_usdt_futures(self) -> list[str]:

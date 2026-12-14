@@ -26,6 +26,7 @@ from config.settings import (
     BINANCE_TESTNET,
     INITIAL_CAPITAL,
     LIVE_MODE,
+    MARKET,
     MAX_DRAWDOWN,
     MAX_LIVE_ORDER_USDT,
     MAX_POSITIONS,
@@ -137,6 +138,9 @@ def _exchange():
         raise SystemExit("[watchdog] live mode needs an API key")
     if not os.getenv("QS_WATCHDOG_API_KEY"):
         print("[watchdog] WARNING: sharing the bot's API key; set QS_WATCHDOG_API_KEY", flush=True)
+    if MARKET == "spot":
+        from exchange.binance_spot import SpotExchange
+        return SpotExchange.connect(key, secret, BINANCE_TESTNET)
     return ccxt.binanceusdm({"apiKey": key, "secret": secret, "enableRateLimit": True,
                              "timeout": 20000, "sandbox": BINANCE_TESTNET})
 

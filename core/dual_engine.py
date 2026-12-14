@@ -16,7 +16,7 @@ from config.dual_settings import (
     PASSIVE_LEVERAGE,
     PASSIVE_MAX_POSITIONS,
 )
-from config.settings import DASHBOARD_ENABLED, LIVE_MODE, LOOP_DELAY_SECONDS, STORAGE_DIR, _env_float
+from config.settings import DASHBOARD_ENABLED, LIVE_MODE, LOOP_DELAY_SECONDS, MARKET, STORAGE_DIR, _env_float
 from core.broker import create_broker
 from core.logger import get_logger
 from core.state_manager import StateManager
@@ -62,6 +62,10 @@ CYCLE_PRINT_INTERVAL = 20
 # A human creates this to stop NEW passive entries (open ones keep their stops);
 # delete it to resume. Replays use a temp storage dir, so they still test passive.
 PASSIVE_PAUSE_FILE = STORAGE_DIR / "PAUSE_PASSIVE"
+# Entries need this feed's newest closed bar to be current (data/validation.py).
+FEED_PROBE = ("BTC/USDT:USDT", "15m")
+# An entry's live price may sit at most this far from its signal bar's close.
+MAX_ENTRY_PRICE_DRIFT = 0.15
 
 
 class DualEngine:
@@ -150,6 +154,7 @@ class DualEngine:
         self._cooldowns:    dict[str, float] = {}   # f"{strategy}:{symbol}" → expiry ts
         self._conflict_logged: dict[str, float] = {}  # symbol → last log ts (rate-limit spam)
         self._prev_regime:      str = ""
+        self._feed_down:        bool = False
         self._active_idle_cycles: int = 0
         self.cycle = 0
         self.last_report_at = clock.now()
@@ -461,18 +466,20 @@ class DualEngine:
     # ── position close helpers ─────────────────────────────────────────────────
 
     # Binance taker fee, charged on both legs of a round trip.
-    TAKER_FEE = 0.0004
+    TAKER_FEE = 0.0004          # USDT-M futures
+    SPOT_TAKER_FEE = 0.001      # spot, no BNB discount (QS_MARKET=spot)
 
     @classmethod
     def _round_trip_fee(cls, notional: float) -> float:
-        return round(float(notional or 0.0) * cls.TAKER_FEE * 2, 4)
+        fee = cls.SPOT_TAKER_FEE if MARKET == "spot" else cls.TAKER_FEE
+        return round(float(notional or 0.0) * fee * 2, 4)
 
     def _funding_cost(self, position: dict, notional: float) -> float:
         """Funding settled while the position was open, as a cost; longs pay a
         positive rate. Paper only: live, the exchange debits it from the wallet.
         ponytail: entry notional, not mark at each settlement; unpriced (logged)
         if the history can't be read."""
-        if LIVE_MODE or not notional:
+        if LIVE_MODE or MARKET == "spot" or not notional:   # spot has no funding
             return 0.0
         try:
             from data.binance_client import BinanceClient
@@ -1019,6 +1026,9 @@ class DualEngine:
     def _live_blocked(self, strategy: str, signal: dict) -> str | None:
         """Why a live entry may not open, or None. Fail-closed: no record = blocked."""
         gate = self._live_gate.get(strategy) or {}
+        judged = gate.get("market") or "futures"      # records before spot existed were futures
+        if judged != MARKET:
+            return f"{strategy} edge_gate was judged on {judged}, live orders go to {MARKET}"
         if strategy == "active":
             mode = signal.get("signal_mode") or "?"
             if not (gate.get("modes") or {}).get(mode):
@@ -1033,6 +1043,8 @@ class DualEngine:
         signal: dict,
         strategy: str,
     ) -> bool:
+        if MARKET == "spot" and signal.get("side") != "LONG":
+            return False                              # spot is long-only, paper and live
         if LIVE_MODE:
             blocked = self._live_blocked(strategy, signal)
             if blocked:
@@ -1042,15 +1054,20 @@ class DualEngine:
         # Signals price off the last CLOSED bar (up to one bar old; passive 4h).
         # Keep the strategy's TP/SL distances but measure them from the price
         # we trade at, so a stop is never on the wrong side of the market.
+        # No live price, or one far from the bar the signal saw (a bad tick):
+        # no entry. ponytail: fixed 15% band; per-symbol volatility if it bites.
         try:
             px, ref = float(self.broker.get_price(signal["symbol"])), float(signal["entry_price"])
-            if px > 0 and ref > 0:
-                for k in ("stop_loss", "take_profit"):
-                    if signal.get(k):
-                        signal[k] = round(signal[k] * px / ref, 8)
-                signal["entry_price"] = px
         except Exception as exc:
-            self.log.warning(f"[Entry] {signal['symbol']}: no live price, levels from the signal bar: {exc}")
+            px, ref = 0.0, 1.0
+            self.log.warning(f"[Entry] {signal['symbol']}: skipped, no live price: {exc}")
+        if not (px > 0 and ref > 0 and abs(px / ref - 1) <= MAX_ENTRY_PRICE_DRIFT):
+            self.log.warning(f"[Entry] {signal['symbol']}: skipped, live price {px} vs signal bar {ref}")
+            return False
+        for k in ("stop_loss", "take_profit"):
+            if signal.get(k):
+                signal[k] = round(signal[k] * px / ref, 8)
+        signal["entry_price"] = px
         price = signal["entry_price"]
         size  = self._build_position_size(
             portfolio, signal.get("max_position_value", 0.0), price
@@ -2352,6 +2369,22 @@ class DualEngine:
                     self.log.exception("[DualEngine] state persist failed after error")
             time.sleep(LOOP_DELAY_SECONDS)
 
+    def _feed_problem(self) -> str | None:
+        """Why the reference 15m feed can't be traded on (data/validation.py),
+        alerting once when it goes bad and once when it recovers."""
+        try:
+            problem = None if len(self.market_state.market.get_ohlcv_df(*FEED_PROBE, limit=5)) else "no bars"
+        except Exception as exc:
+            problem = str(exc)
+        if problem and not self._feed_down:
+            self.log.error(f"[Feed] no new entries: {problem}")
+            self.alerting.data_feed(f"No new entries: {problem}")
+        elif not problem and self._feed_down:
+            self.log.info("[Feed] recovered, entries resume")
+            self.alerting.data_feed("Feed recovered, entries resume")
+        self._feed_down = bool(problem)
+        return problem
+
     def _cycle(self) -> None:
         """One pass of the trading loop. run() repeats it on the wall clock;
         backtest/engine_replay.py calls it at simulated times."""
@@ -2395,6 +2428,11 @@ class DualEngine:
             # running at the normal cadence); only new entries stop.
             if self._should_print_cycle():
                 self.log.warning(f"[HALT] no new trades: {_halted} — rm storage/HALT to resume")
+            self._persist_state(market_state)
+            return
+
+        # Same for a bad or stale reference feed: stops ran above, entries wait.
+        if self._feed_problem():
             self._persist_state(market_state)
             return
 

@@ -4,6 +4,7 @@ import numpy as np
 
 from data.binance_client import BinanceClient
 from data.indicators import ohlcv_to_df
+from data.validation import ohlcv_problem
 
 # Cache TTL per timeframe — longer candles change less often
 _TTL_MAP = {
@@ -43,8 +44,9 @@ class MarketData:
             self._cache[key] = (now, df, candles)
             return df
         except Exception:
-            # Return stale cache rather than crashing
-            if cached:
+            # Fall back to the cache only while its newest bar is still the
+            # latest: a dead feed must not keep strategies trading on old bars.
+            if cached and ohlcv_problem(cached[2], timeframe, now * 1000) is None:
                 return cached[1]
             raise
 
