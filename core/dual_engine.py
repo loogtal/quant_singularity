@@ -147,8 +147,6 @@ class DualEngine:
         self._cooldowns:    dict[str, float] = {}   # f"{strategy}:{symbol}" → expiry ts
         self._conflict_logged: dict[str, float] = {}  # symbol → last log ts (rate-limit spam)
         self._prev_regime:      str = ""
-        self._regime_candidate: str = ""
-        self._regime_streak:    int = 0
         self._active_idle_cycles: int = 0
         self.cycle = 0
         self.last_report_at = clock.now()
@@ -2395,18 +2393,8 @@ class DualEngine:
 
         # ── regime routing ──────────────────────────────────────────────
         route = self.regime_router.route(market_state)
-        raw_regime = market_state.get("regime", "")
-        # Debounce: require 3 consecutive same-regime reads before flipping.
-        # Prevents single-candle spikes from halting all trading.
-        if raw_regime == self._regime_candidate:
-            self._regime_streak += 1
-        else:
-            self._regime_candidate = raw_regime
-            self._regime_streak = 1
-        if self._regime_streak >= 3 or not self._prev_regime:
-            current_regime = raw_regime
-        else:
-            current_regime = self._prev_regime
+        # Already held for an hour by MarketState, the same view the router uses.
+        current_regime = market_state.get("regime", "")
         if current_regime != self._prev_regime and self._prev_regime:
             self._handle_regime_shift(self._prev_regime, current_regime)
             self.alerting.regime_change(self._prev_regime, current_regime)

@@ -157,16 +157,30 @@ def test_dual_risk_daily_loss_gate():
 
 # ── regime hysteresis (anti-flicker, fixed this cycle) ───────────────────────
 
-def test_regime_hysteresis_ignores_single_blip():
+def test_regime_must_hold_an_hour_before_it_switches():
+    """Hysteresis counted cycles. Live cycles every ~15-20s, so 2 reads (plus
+    the engine's 3) let a classifier sitting on a threshold flip the regime
+    every few minutes (paper, 14 Dec: SIDEWAYS<->BULL every 10-60 min,
+    BEAR->BULL in 30 min). Now it is time: one hour, the same in replays."""
+    from core import clock
     from meta.market_state import MarketState
     ms = MarketState.__new__(MarketState)
-    ms._confirmed_regime = "sideways"; ms._pending_regime = None
-    ms._pending_count = 0; ms._CONFIRM_CYCLES = 2
-    out = [ms._confirm_regime(r) for r in
-           ["sideways", "bull", "sideways", "bull", "bull", "sideways", "sideways"]]
-    assert out[1] == "sideways"   # 1-cycle blip ignored
-    assert out[4] == "bull"       # 2 consecutive commits
-    assert out[6] == "sideways"   # later sustained switch commits
+    t0 = 1_800_000_000.0
+    flicker = ["bear"] + ["bull"] * 15 + ["bear"] * 6 + ["bull"] * 30 + ["sideways"] * 3   # 20s reads
+    try:
+        out = []
+        for i, r in enumerate(flicker):
+            clock.freeze(t0 + 20 * i)
+            out.append(ms._confirm_regime(r))
+        assert set(out) == {"bear"}, out          # first read taken at once; flicker never switches
+        t1 = t0 + 20 * len(flicker)
+        for k in range(0, 3600, 20):              # bull held for just under an hour
+            clock.freeze(t1 + k)
+            assert ms._confirm_regime("bull") == "bear", k
+        clock.freeze(t1 + 3600)
+        assert ms._confirm_regime("bull") == "bull"
+    finally:
+        clock.freeze(None)
 
 
 # ── evolver R:R constraint (bugs fixed this cycle) ───────────────────────────
@@ -1163,7 +1177,7 @@ def _synthetic_recording(path: Path, end_ms: int = 1_735_689_600_000) -> None:
                    "start_ms": end_ms - 86_400_000, "end_ms": end_ms}, f)
 
 
-REPLAY_SNAPSHOT = "86509f75efefa104"
+REPLAY_SNAPSHOT = "00026d636dd999b7"
 
 
 def test_engine_replay_is_isolated_offline_and_deterministic():

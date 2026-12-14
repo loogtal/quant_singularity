@@ -25,13 +25,15 @@ class MarketState:
             "btc_change_24h": 0.0,
         }
         self._last_fallback_log: float = 0.0   # rate-limit log spam
-        # Regime hysteresis: a new regime must persist CONFIRM_CYCLES cycles before it
-        # takes effect, so single-cycle blips near a threshold don't flip the regime
-        # (and churn mode selection). Light (2 cycles) so it can never get "stuck".
-        self._confirmed_regime: str = "sideways"
-        self._pending_regime: str | None = None
-        self._pending_count: int = 0
-        self._CONFIRM_CYCLES: int = 2
+
+    # Regime hysteresis, in time not cycles: a new regime must hold for
+    # CONFIRM_SECONDS before it takes effect (live cycles every ~15-20s and a
+    # replay every 15m, so a cycle count meant ~40s live but 30m in replays).
+    # The first read after start is taken at once.
+    _CONFIRM_SECONDS = 3600
+    _confirmed_regime: str | None = None
+    _pending_regime: str | None = None
+    _pending_since: float = 0.0
 
     def detect_regime(self, closes: np.ndarray) -> str:
         return self.regime_classifier.classify(closes)
@@ -46,17 +48,15 @@ class MarketState:
         return round(float(np.clip(combined / 0.05, 0.05, 0.99)), 4)
 
     def _confirm_regime(self, raw: str) -> str:
-        """Require a new regime to persist CONFIRM_CYCLES cycles before switching."""
-        if raw == self._confirmed_regime:
-            self._pending_regime, self._pending_count = None, 0
-            return self._confirmed_regime
-        if raw == self._pending_regime:
-            self._pending_count += 1
-        else:
-            self._pending_regime, self._pending_count = raw, 1
-        if self._pending_count >= self._CONFIRM_CYCLES:
-            self._confirmed_regime = raw
-            self._pending_regime, self._pending_count = None, 0
+        """Switch only once a new regime has held for _CONFIRM_SECONDS."""
+        now = clock.now()
+        if self._confirmed_regime is None or raw == self._confirmed_regime:
+            self._confirmed_regime, self._pending_regime = raw, None
+            return raw
+        if raw != self._pending_regime:
+            self._pending_regime, self._pending_since = raw, now
+        if now - self._pending_since >= self._CONFIRM_SECONDS:
+            self._confirmed_regime, self._pending_regime = raw, None
         return self._confirmed_regime
 
     def update(self, intel: dict | None = None) -> dict:
