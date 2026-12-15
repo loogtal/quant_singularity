@@ -64,6 +64,11 @@ CYCLE_PRINT_INTERVAL = 20
 # A human creates this to stop NEW passive entries (open ones keep their stops);
 # delete it to resume. Replays use a temp storage dir, so they still test passive.
 PASSIVE_PAUSE_FILE = STORAGE_DIR / "PAUSE_PASSIVE"
+# A human creates this to forward-test funding carry in PAPER: the passive book
+# runs strategy/carry.py whatever the evolver's genome says. Live ignores it and
+# runs carry only from an approved version's params. ponytail: deleting it leaves
+# open carry positions to their stops (no more rebalances); close them by hand.
+PAPER_CARRY_FILE = STORAGE_DIR / "PAPER_CARRY"
 # Entries need this feed's newest closed bar to be current (data/validation.py).
 FEED_PROBE = ("BTC/USDT:USDT", "15m")
 # An entry's live price may sit at most this far from its signal bar's close.
@@ -1190,6 +1195,10 @@ class DualEngine:
             self._open_position(self.passive_portfolio, signal, "passive")
             if len(self.passive_portfolio.positions) >= PASSIVE_MAX_POSITIONS:
                 break
+
+    def _carry_on(self) -> bool:
+        """The passive book is carry: by the params' {"carry": 1}, or in paper by PAPER_CARRY_FILE."""
+        return bool(self.passive_strategy.carry) or (not LIVE_MODE and PAPER_CARRY_FILE.exists())
 
     def _rebalance_carry(self, market_state: dict) -> None:
         """The passive book under {"carry": 1} params (strategy/carry.py): on a
@@ -2662,7 +2671,7 @@ class DualEngine:
         # passive hold threshold (STALE check tightens automatically via
         # dd_factor = 0.5 already, so we only need mode restriction here).
         route = self._apply_drawdown_healing(route, dd_factor)
-        if self.passive_strategy.carry:
+        if self._carry_on():
             self._rebalance_carry(market_state)
         else:
             self._open_passive_trades(

@@ -976,6 +976,29 @@ def test_carry_shorts_highest_funding_longs_lowest_and_rebalances_weekly():
         carry.UNIVERSE = saved_universe
 
 
+def test_paper_carry_switch_runs_carry_in_paper_only():
+    """storage/PAPER_CARRY forward-tests carry in paper even though the
+    evolver's genome has no "carry" key; live ignores the file and needs an
+    approved version's {"carry": 1}."""
+    from types import SimpleNamespace
+
+    import core.dual_engine as de
+    saved = de.PAPER_CARRY_FILE, de.LIVE_MODE
+    de.PAPER_CARRY_FILE = Path(tempfile.mkdtemp()) / "PAPER_CARRY"
+    eng = SimpleNamespace(passive_strategy=SimpleNamespace(carry=False))
+    try:
+        de.LIVE_MODE = False
+        assert not de.DualEngine._carry_on(eng)
+        de.PAPER_CARRY_FILE.write_text("")
+        assert de.DualEngine._carry_on(eng)
+        de.LIVE_MODE = True
+        assert not de.DualEngine._carry_on(eng)       # live: the file never switches carry on
+        eng.passive_strategy.carry = True              # an approved version's params
+        assert de.DualEngine._carry_on(eng)
+    finally:
+        de.PAPER_CARRY_FILE, de.LIVE_MODE = saved
+
+
 def test_replay_recorder_always_records_the_carry_universe():
     """A window recorded on a day when thin coins drop out of the top 25 by
     volume would replay a different carry book than the one researched."""
