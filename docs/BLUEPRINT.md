@@ -58,6 +58,45 @@
 
 mean_reversion ได้ GO จาก backtest (พารามิเตอร์กว้าง) แต่ขาดทุนใน paper อย่างมีนัยสำคัญ ดังนั้น **backtest GO อย่างเดียวไม่พอ** `golive_check` จึงต้องให้แต่ละโหมดที่จะเทรด live มีประวัติ paper ≥30 เทรดที่ค่าเฉลี่ยเป็นบวกด้วย (เพิ่มแล้ว) เทรดก่อน ธ.ค. ยังไม่ได้หักค่าธรรมเนียม ผลจริงจึงน่าจะแย่กว่านี้
 
+### 1.2 ผล engine gate และกลยุทธ์ funding carry (2026-12-15)
+
+**พารามิเตอร์เดิม (DEFAULTS):** engine gate 6 ช่วง × 30 วัน (17 มิ.ย. – 14 ธ.ค. 2026) **NO-GO ทุก engine ทั้งสองตลาด**
+- futures: passive −27.5% (0/6 ช่วงกำไร), active ทุกโหมดอยู่ระหว่าง −2.7% ถึง +0.9%
+- spot: passive −21.9% (1/6 ช่วงกำไร)
+
+**กลยุทธ์ใหม่: cross-sectional funding carry** (`strategy/carry.py` ทำงานเป็น passive เมื่อ params ของเวอร์ชันมี `"carry": 1`)
+- ทุก 7 วัน จัดอันดับ 29 เหรียญคงที่ (`carry.UNIVERSE`) ตาม funding เฉลี่ยย้อนหลัง 7 วัน
+- short 3 เหรียญที่ funding สูงสุด, long 3 เหรียญที่ต่ำสุด, ขนาดเท่ากันทุกไม้
+- stop กันภัย 25%, ไม่มี TP หรือ trailing
+- ใช้ได้เฉพาะ futures เพราะต้อง short
+
+ตั้งสมมติฐาน 3 ข้อไว้ล่วงหน้าใน `scripts/research_new_edges.py` แล้วทดสอบบนข้อมูล dev (2022-01 ถึง 2026-06-16, แท่งรายวัน, หักค่าธรรมเนียม 0.07%/ขา และ funding จริง) วัดเป็นช่วงละ 30 วัน:
+
+| สมมติฐาน | รวม | ช่วงที่กำไร | ผล |
+|---|---|---|---|
+| time-series momentum | +53% | 46% | ตก |
+| **funding carry** (stop 25%) | **+91%** | **61%** (DD 17%) | **ผ่าน** |
+| 7-day reversal | −135% | — | ตก |
+
+ผล engine gate ของ carry (futures, 6 ช่วงเดิมที่กันไว้เป็น holdout):
+
+| รอบ | รายชื่อเหรียญ | passive | ผล |
+|---|---|---|---|
+| 1 | top-25 ตาม volume จาก scanner | −9.6%, กำไร 1/6 ช่วง | NO-GO |
+| 2 | 29 เหรียญคงที่ตาม spec (แก้หลังเห็นผลรอบ 1) | +14.8%, กำไร 4/6 ช่วง, DD 10% | GO |
+
+- รอบ 1 แพ้เพราะ scanner ตัดเหรียญ volume ต่ำ (BAT, IOST, QTUM, NEO) ที่ carry เลือก short
+- สคริปต์วิจัยบนช่วงเดียวกันได้ +12.4%
+- **รอบ 2 ใช้ยืนยันไม่ได้** เพราะเป็นการดู holdout ชุดเดิมเป็นครั้งที่สอง
+- ก่อน approve ต้องได้ GO บนช่วงที่อัดหลัง 13 ม.ค. 2027 (ตัวอัดเก็บครบ 29 เหรียญแล้ว)
+
+ความเสี่ยงที่ทราบ:
+- edge อยู่ในเหรียญสภาพคล่องต่ำ
+- stop กินไป −910 USDT ในรอบ 2
+- ข้อมูล dev ครึ่งแรกปี 2026 อ่อนลง (+0.8%)
+- ใช้ได้เฉพาะ futures ซึ่งขัดกับข้อ 0.1 ที่เลือก Spot เป็น live ครั้งแรก
+- ตอนถือ carry ครบ 6 ไม้ guard DIR_CROWD จะบล็อก active ไม่ให้เปิดไม้
+
 ---
 
 ## 2. Architecture (เป้าหมาย)
@@ -193,7 +232,7 @@ Order = `{id, client_id, symbol, side, amount, filled, average, status}`
 |---|---|
 | 1 Foundation | เสร็จ (T2 data validation) |
 | 2 Intelligence | rule-based มีแล้ว, research agent (LLM, เสนอได้อย่างเดียว) เสร็จใน T6 |
-| 3 Portfolio & Backtesting | engine replay + edge gate เสร็จ (T1) แต่ยังไม่มี strategy ที่ได้ GO |
+| 3 Portfolio & Backtesting | engine replay + edge gate เสร็จ (T1); funding carry ได้ GO แต่เป็นการดู holdout ครั้งที่สอง ต้องยืนยันบนช่วงใหม่หลัง 13 ม.ค. 2027 (ดู 1.2) |
 | 4 Execution | Futures + Spot long-only + order ledger เสร็จ (T3/T4); รอรัน Spot testnet smoke |
 | 5 Self-Improvement | versioning เสร็จ ส่วน reflection/memory ทำทีหลัง |
 | 6 Production | monitoring เสร็จ (T5), host พร้อมแต่ยังไม่มี VPS (T8), live รอเกณฑ์ข้อ 7 |
