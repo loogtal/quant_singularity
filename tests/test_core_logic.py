@@ -1595,6 +1595,37 @@ def test_golive_needs_a_positive_paper_record_per_mode():
             "losing, and too few trades, both fail"
 
 
+def test_golive_judges_an_approved_carry_version_on_carry_paper_trades_only():
+    import sqlite3
+
+    import config.settings as cs
+    import scripts.golive_check as gl
+    from self_evolve import strategy_versions as sv
+
+    saved = cs.TRADES_DB, sv.live_gate, sv.live_params
+    with tempfile.TemporaryDirectory() as d:
+        db = Path(d) / "trades.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE trades (strategy TEXT, signal_mode TEXT, pnl REAL)")
+        con.executemany("INSERT INTO trades VALUES (?, ?, ?)",
+                        [("passive", "", -5.0)] * 40 + [("passive", "carry", 1.0)] * 30)
+        con.commit(); con.close()
+        try:
+            cs.TRADES_DB = db
+            sv.live_gate = lambda s: {"go": True} if s == "passive" else {}
+            sv.live_params = lambda s: {"carry": 1} if s == "passive" else None
+            assert "passive/carry (30 trades" in gl._check_paper_record(), \
+                "the old passive logic's losses must not block (or prop up) carry"
+            sv.live_params = lambda s: {} if s == "passive" else None
+            try:
+                gl._check_paper_record()
+                raise AssertionError("a non-carry passive version is judged on all passive trades")
+            except ValueError:
+                pass
+        finally:
+            cs.TRADES_DB, sv.live_gate, sv.live_params = saved
+
+
 class _WatchEx:
     """Exchange stub for the watchdog: positions, trigger orders, balance."""
 

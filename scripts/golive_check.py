@@ -345,7 +345,9 @@ def _check_paper_record():
     from self_evolve import strategy_versions
     want = []
     if strategy_versions.live_gate("passive").get("go"):
-        want.append(("passive", ""))
+        # A carry version is judged on its own paper trades, not the older passive logic's.
+        carry = (strategy_versions.live_params("passive") or {}).get("carry")
+        want.append(("passive", "carry" if carry else ""))
     want += [("active", m) for m, go in
              (strategy_versions.live_gate("active").get("modes") or {}).items() if go]
     if not want:
