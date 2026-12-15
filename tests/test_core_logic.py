@@ -976,6 +976,14 @@ def test_carry_shorts_highest_funding_longs_lowest_and_rebalances_weekly():
         carry.UNIVERSE = saved_universe
 
 
+def test_replay_recorder_always_records_the_carry_universe():
+    """A window recorded on a day when thin coins drop out of the top 25 by
+    volume would replay a different carry book than the one researched."""
+    import scripts.record_replay_data as rec
+    from strategy import carry
+    assert set(carry.UNIVERSE) <= set(rec.ALWAYS)
+
+
 def test_carry_positions_exit_only_at_their_stop_or_a_rebalance():
     """Trend exits (STALE after 5 days, trailing, partial TP, regime-shift
     breakeven lock) would cut the carry book short of what was researched;
