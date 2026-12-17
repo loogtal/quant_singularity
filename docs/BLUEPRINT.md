@@ -99,7 +99,7 @@ mean_reversion ได้ GO จาก backtest (พารามิเตอร�
 
 **Forward test ใน paper (เริ่ม 2026-12-15):**
 - สวิตช์ `storage/PAPER_CARRY` ทำให้ passive ใน paper รัน carry โดยไม่สนพารามิเตอร์จาก evolver ส่วน live จะไม่อ่านสวิตช์นี้
-- book แรกจะจัดวันพฤหัสที่ 17 ธ.ค. 2026 เวลา 07:00 (ไทย)
+- book แรกจัดเมื่อ 2026-12-15 19:33 หลังจาก BNB SHORT ไม้เก่าโดน trailing stop (book ว่าง → `carry.due` สร้างทันที): LONG IOTA/ATOM/ALGO, SHORT TRX/ZEC/NEO ตรงกับ dry run, stop 25% ทุกไม้; rebalance ทุกวันพฤหัส 07:00 (ไทย) — 2026-12-17 ปิด TRX เปิด DASH SHORT
 - `golive_check` ตัดสินเวอร์ชัน carry จากเทรด `signal_mode = "carry"` เท่านั้น จึงไม่นับเทรด passive แบบเดิมที่ขาดทุน เกณฑ์เดิมยังใช้ครบ คือต้องมีอย่างน้อย 30 เทรดและเฉลี่ยเป็นบวก
 
 **เส้นทางถึง live ของ carry:**
